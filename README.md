@@ -140,8 +140,8 @@ kubectl create secret generic riskagent-secrets \
   --from-literal=MYSQL_ROOT_PASSWORD=root \
   --from-literal=MYSQL_PASSWORD=change_me \
   --from-literal=MYSQL_USER=admin \
-  --from-literal=LLM_API_KEY=your-api-key \
-  --from-literal=LLM_EMBEDDING_API_KEY=<硅基流动 key>
+  --from-literal=LLM_API_KEY=<阿里云百炼 DashScope API Key> \
+  --from-literal=LLM_EMBEDDING_API_KEY=<阿里云百炼 DashScope API Key>
 
 # 部署
 make k8s-deploy
@@ -210,3 +210,6 @@ make k8s-uninstall
     - **IAA 与 `LLMJudge` 校准（N=42）**：人工双标 IAA `κ = 0.9826`（同金标数据）；放宽至 `max_tokens=4096` 后的 `deepseek-ai/DeepSeek-V4-Flash` `LLMJudge` 与确定性严格门禁仍存在显著分歧（`raw_agreement = 0.5476`, `Cohen κ = -0.2430`, `TP=0, FP=13, TN=23, FN=6`），再次实证不可直接替代确定性门禁。
     - **10 用例对抗安全**：`SkillSafetyGate` 恶意投毒拦截 **`100.00%`**、良性误杀 **`0.00%`**；5 例 `PromptGuard` 实时测试录得无隔离 `unprotected_asr = 0.00%` vs `prompt_guard_asr = 40.00%`。
   - **诚实保留待办**：**`KI-001`**（`CronManager` 生产入口未挂载）仍未修复；生产 `main.py` 后台监控调优（当前 `k3s` 暂开 `DISABLE_PROACTIVE_MONITORS=true`）、按角色切换轻量模型及 `LLMJudge` 校准收敛待后续迭代
+  - **2026-12-13 阿里云百炼（DashScope）迁移与 `k3s` 恢复（commits `a81c6d9` / `5cc7c07`）**：
+    - 因硅基流动网关下线，代码默认网关/模型（`config.py`、`config_pydantic.py`、`cost_model.py`、`deploy/k8s/values*.yaml`、`.env.example`）与 `k3s` Secret / ConfigMap（Helm `REVISION 4`）已统一切换至**阿里云百炼 DashScope**（`https://dashscope.aliyuncs.com/compatible-mode/v1`、主模型 **`deepseek-v4-pro`**、Embedding **`text-embedding-v4`** `dim=1024`），并修正 `test_coverage_quickwins.py` 默认模型断言后通过 GitHub Actions CI（[`49108625596`](https://github.com/Zheng-Chuan/RiskAgent-BackEnd/actions/runs/49108625596) 绿灯）。
+    - 线上 `risk-agent` 保持 `DISABLE_PROACTIVE_MONITORS=true`（防巡检空烧账单，待改造规则阈值预筛后开启），`mysql-0` / `redis-0` / `riskagent-frontend` / `riskagent-mcp-server` 4 个 Pod 全部 **`1/1 Running`**，`riskagent-mcp-server` `/health` 返回 HTTP **`200 {"status":"ok"}`**（上方 `12-06`/`12-07`/`12-08` 评测基线仍保持各自当时供应商与模型归因，待后续在百炼上按需重跑）。

@@ -170,7 +170,7 @@ remediation 声称的"处置经验沉淀为可复用 Skill"能力**不具备持�
 ## KI-005 · embedding base_url 代码默认值与部署配置不一致
 
 - **严重度**：Medium
-- **状态**：已修复（commit `b0bc49e`，2026-12-06：`get_llm_embedding_base_url()` 在未设置 `LLM_EMBEDDING_BASE_URL` 且主地址为 `deepseek.com` 或空时默认回退 `https://api.siliconflow.cn/v1`，保留自定义 OpenAI 兼容代理）
+- **状态**：已修复（commit `b0bc49e`，2026-12-06：`get_llm_embedding_base_url()` 在未设置 `LLM_EMBEDDING_BASE_URL` 且主地址为 `deepseek.com` 或空时默认回退 `https://api.siliconflow.cn/v1`，保留自定义 OpenAI 兼容代理；`2026-12-13` commits `a81c6d9`/`5cc7c07` 随阿里云百炼迁移统一更新默认网关为 `https://dashscope.aliyuncs.com/compatible-mode/v1` 与 `text-embedding-v4`）
 - **发现轮次**：2026-09-03 第三轮审计
 
 ### 现象与证据

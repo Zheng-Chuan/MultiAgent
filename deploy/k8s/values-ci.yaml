@@ -57,10 +57,10 @@ grafana:
   enabled: false
 
 llm:
-  baseUrl: https://api.siliconflow.cn/v1
-  model: deepseek-ai/DeepSeek-V4-Pro
-  embeddingModel: BAAI/bge-m3
-  embeddingBaseUrl: https://api.siliconflow.cn/v1
+  baseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
+  model: deepseek-v4-pro
+  embeddingModel: text-embedding-v4
+  embeddingBaseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
 
 skill:
   queryRewriteEnabled: "true"

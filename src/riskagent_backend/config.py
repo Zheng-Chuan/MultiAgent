@@ -105,7 +105,7 @@ def get_llm_api_key() -> str:
 
 
 def get_llm_base_url() -> str:
-    """获取 LLM 主机 Base URL. 当前项目默认使用硅基流动 SiliconFlow API."""
+    """获取 LLM 主机 Base URL. 当前项目默认使用阿里云百炼 DashScope API."""
     value = (get_settings().llm_base_url or "").strip().rstrip("/")
     if not value:
         raise ValueError("LLM_BASE_URL is not set")
@@ -113,9 +113,9 @@ def get_llm_base_url() -> str:
 
 
 def get_llm_model() -> str:
-    """获取 LLM 模型 ID;优先读 LLM_MODEL,默认 deepseek-ai/DeepSeek-V4-Pro (硅基流动 SiliconFlow)."""
+    """获取 LLM 模型 ID;优先读 LLM_MODEL,默认 deepseek-v4-pro (阿里云百炼 DashScope)."""
     value = (get_settings().llm_model or "").strip()
-    return value or "deepseek-ai/DeepSeek-V4-Pro"
+    return value or "deepseek-v4-pro"
 
 
 def get_llm_http_referer() -> str:
@@ -139,22 +139,22 @@ def get_llm_resolve_ip() -> str:
 
 
 def get_llm_embedding_model() -> str:
-    """获取 LLM embedding 模型名称;优先读 LLM_EMBEDDING_MODEL,默认 BAAI/bge-m3.
+    """获取 LLM embedding 模型名称;优先读 LLM_EMBEDDING_MODEL,默认 text-embedding-v4.
 
-    用于 RFC-005 需求二: embedding (BAAI/bge-m3, 1024 维).
+    用于 RFC-005 需求二: embedding (text-embedding-v4, 1024 维).
     """
     value = (get_settings().llm_embedding_model or "").strip()
-    return value or "BAAI/bge-m3"
+    return value or "text-embedding-v4"
 
 
-DEFAULT_LLM_EMBEDDING_BASE_URL = "https://api.siliconflow.cn/v1"
+DEFAULT_LLM_EMBEDDING_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 
 def get_llm_embedding_base_url() -> str:
     """获取 embedding 专用 Base URL.
 
     DeepSeek 官方 API 不提供 embeddings 端点, 故当 LLM_EMBEDDING_BASE_URL 未设置且
-    LLM_BASE_URL 未配置或指向 deepseek.com 时默认回退硅基流动 (https://api.siliconflow.cn/v1);
+    LLM_BASE_URL 未配置或指向 deepseek.com 时默认回退阿里云百炼 (https://dashscope.aliyuncs.com/compatible-mode/v1);
     若 LLM_BASE_URL 指向自定义 OpenAI 兼容代理, 则保留该代理地址作为回退.
     """
     settings_obj = get_settings()

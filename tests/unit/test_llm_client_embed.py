@@ -521,11 +521,11 @@ def test_cost_model_embedding_in_chain_cost() -> None:
 # 配置 getter
 # ------------------------------------------------------------------ #
 def test_config_get_llm_embedding_model_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """默认值为 BAAI/bge-m3 (硅基流动)."""
+    """默认值为 text-embedding-v4 (阿里云百炼)."""
     monkeypatch.delenv("LLM_EMBEDDING_MODEL", raising=False)
     from riskagent_backend.config import get_llm_embedding_model
 
-    assert get_llm_embedding_model() == "BAAI/bge-m3"
+    assert get_llm_embedding_model() == "text-embedding-v4"
 
 
 def test_config_get_llm_embedding_model_custom(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -135,15 +135,15 @@ memory:
   ttl: "86400"
   maxLen: "2000"
 
-# LLM 配置 (Chat: DeepSeek 官方 API; Embedding: 硅基流动, DeepSeek 官方无 embeddings 端点)
+# LLM 配置 (阿里云百炼 DashScope API: DeepSeek Chat + text-embedding-v4)
 llm:
   apiKey: ""
-  baseUrl: https://api.siliconflow.cn/v1
-  model: deepseek-ai/DeepSeek-V4-Pro
+  baseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
+  model: deepseek-v4-pro
   httpReferer: ""
   appTitle: ""
-  embeddingModel: BAAI/bge-m3
-  embeddingBaseUrl: https://api.siliconflow.cn/v1
+  embeddingModel: text-embedding-v4
+  embeddingBaseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
   embeddingApiKey: ""
 
   costPromptPer1k: ""

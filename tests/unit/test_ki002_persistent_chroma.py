@@ -87,10 +87,10 @@ async def test_skill_embedding_client_offline_fallback_and_remote_path(
     """KI-002: SkillEmbeddingClient uses LlmClient.embed when configured and falls back offline."""
     from riskagent_backend.skills.skill_embedding import SkillEmbeddingClient
 
-    # Offline / unset credentials -> deterministic dense fallback
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    monkeypatch.delenv("LLM_EMBEDDING_API_KEY", raising=False)
-    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    # Offline / unset credentials -> deterministic dense fallback (setenv "" overrides .env)
+    monkeypatch.setenv("LLM_API_KEY", "")
+    monkeypatch.setenv("LLM_EMBEDDING_API_KEY", "")
+    monkeypatch.setenv("LLM_BASE_URL", "")
     client = SkillEmbeddingClient()
     vec = await client.embed("check desk exposure")
     assert len(vec) == 256
@@ -108,15 +108,15 @@ async def test_skill_embedding_client_offline_fallback_and_remote_path(
 def test_ki005_embedding_base_url_defaults_and_proxy_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """KI-005: Default embedding base URL uses siliconflow when LLM_BASE_URL is deepseek or unset."""
+    """KI-005: Default embedding base URL uses DashScope when LLM_BASE_URL is deepseek or unset."""
     from riskagent_backend import config
 
     monkeypatch.setenv("LLM_EMBEDDING_BASE_URL", "")
     monkeypatch.setenv("LLM_BASE_URL", "https://api.deepseek.com")
-    assert config.get_llm_embedding_base_url() == "https://api.siliconflow.cn/v1"
+    assert config.get_llm_embedding_base_url() == "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
     monkeypatch.setenv("LLM_BASE_URL", "")
-    assert config.get_llm_embedding_base_url() == "https://api.siliconflow.cn/v1"
+    assert config.get_llm_embedding_base_url() == "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
     # Custom OpenAI-compatible proxy override preserved
     monkeypatch.setenv("LLM_BASE_URL", "https://proxy.example.com/v1/")

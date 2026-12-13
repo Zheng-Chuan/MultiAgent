@@ -40,7 +40,7 @@ jobs:
         env:
           REDIS_URL: "redis://localhost:6379/0"
           LLM_API_KEY: "ci-dummy-key"
-          LLM_BASE_URL: "https://api.siliconflow.cn/v1"
+          LLM_BASE_URL: "https://dashscope.aliyuncs.com/compatible-mode/v1"
           MYSQL_PASSWORD: ""
         run: PYTHONPATH=src python -m pytest tests/unit/ -v --tb=short
 

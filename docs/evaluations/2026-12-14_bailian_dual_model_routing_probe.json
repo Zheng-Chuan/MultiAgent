@@ -1,0 +1,55 @@
+{
+  "generated_at": "2026-12-14 19:27:32 CST",
+  "llm_model": "deepseek-v4-pro",
+  "llm_fast_model": "deepseek-v4.1-flash",
+  "probes": [
+    {
+      "label": "fast_critic",
+      "agent_name": "critic",
+      "stage": "critic",
+      "routed_model": "deepseek-v4.1-flash",
+      "non_empty": true,
+      "duration_seconds": 0.65,
+      "prompt_tokens": 20,
+      "completion_tokens": 7,
+      "reasoning_tokens": 0,
+      "preview": "{\"verdict\":\"ok\"}"
+    },
+    {
+      "label": "fast_intent",
+      "agent_name": "intent",
+      "stage": "intent",
+      "routed_model": "deepseek-v4.1-flash",
+      "non_empty": true,
+      "duration_seconds": 0.85,
+      "prompt_tokens": 18,
+      "completion_tokens": 37,
+      "reasoning_tokens": 0,
+      "preview": "This request is **benign** — it's a routine risk/portfolio query asking to check a specific trader's delta exposure, a s"
+    },
+    {
+      "label": "pro_orchestrator",
+      "agent_name": "orchestrator",
+      "stage": "final_answer",
+      "routed_model": "deepseek-v4-pro",
+      "non_empty": true,
+      "duration_seconds": 8.83,
+      "prompt_tokens": 17,
+      "completion_tokens": 280,
+      "reasoning_tokens": 249,
+      "preview": "Mitigating a delta limit breach entails promptly executing offsetting hedges or position adjustments to reduce net direc"
+    },
+    {
+      "label": "pro_synthesis",
+      "agent_name": "analyst",
+      "stage": "final_answer",
+      "routed_model": "deepseek-v4.1-flash",
+      "non_empty": true,
+      "duration_seconds": 15.36,
+      "prompt_tokens": 17,
+      "completion_tokens": 58,
+      "reasoning_tokens": 0,
+      "preview": "One key risk factor in VaR backtesting exceptions is **model misspecification** — specifically, the VaR model's assumpti"
+    }
+  ]
+}

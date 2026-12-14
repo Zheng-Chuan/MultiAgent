@@ -106,6 +106,56 @@ def _normalize_response_payload(data: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+_FAST_STAGES = frozenset({
+    "intent",
+    "routing",
+    "critic",
+    "moderator",
+    "moderate",
+    "query_rewrite",
+    "skill_summary",
+    "memory_summary",
+    "perception",
+})
+
+_FAST_AGENTS = frozenset({
+    "intent",
+    "intent_agent",
+    "critic",
+    "critic_agent",
+    "moderator",
+    "moderator_agent",
+    "skill_injector",
+    "skill_proposer",
+})
+
+
+def _resolve_model_and_thinking(
+    *,
+    model: Optional[str],
+    agent_name: str,
+    stage: str,
+) -> tuple[str, bool]:
+    """Resolve target model (fast vs reasoning) and whether deep thinking should be enabled."""
+    fast_model = config.get_llm_fast_model()
+    if model and str(model).strip():
+        used_model = str(model).strip()
+    elif fast_model and (
+        str(stage or "").strip().lower() in _FAST_STAGES
+        or str(agent_name or "").strip().lower() in _FAST_AGENTS
+    ):
+        used_model = fast_model
+    else:
+        used_model = config.get_llm_model()
+
+    used_model = used_model.strip()
+    thinking_env = os.getenv("LLM_ENABLE_THINKING", "").strip().lower()
+    use_thinking = not (
+        "flash" in used_model.lower() or thinking_env in {"0", "false", "no", "off"}
+    )
+    return used_model, use_thinking
+
+
 class LlmClient:
     """LLM 异步客户端."""
 
@@ -181,7 +231,11 @@ class LlmClient:
         if not isinstance(messages, list) or not messages:
             raise LLMError(code="INVALID_INPUT", message="messages 不能为空")
 
-        used_model = (model or config.get_llm_model()).strip()
+        used_model, use_thinking = _resolve_model_and_thinking(
+            model=model,
+            agent_name=agent_name,
+            stage=stage,
+        )
         if not used_model:
             raise LLMError(code="INVALID_CONFIG", message="LLM_MODEL 为空")
 
@@ -201,9 +255,13 @@ class LlmClient:
             "model": used_model,
             "messages": messages,
             "temperature": float(temperature),
-            # DeepSeek 官方格式: 显式开启深度思考 (历史参数 enable_thinking 会被官方 API 忽略)
-            "thinking": {"type": "enabled"},
         }
+        if use_thinking:
+            # DeepSeek 官方格式: 显式开启深度思考 (历史参数 enable_thinking 会被官方 API 忽略)
+            payload["thinking"] = {"type": "enabled"}
+        else:
+            # 阿里云百炼轻量模型关闭思考，消除 reasoning_tokens 开销与截断风险
+            payload["enable_thinking"] = False
         if max_tokens is not None:
             payload["max_tokens"] = int(max_tokens)
         if response_format is not None:
@@ -268,9 +326,35 @@ class LlmClient:
                                 status_code=int(resp.status),
                             )
                         data = _normalize_response_payload(data)
-                        
-                        # 写入缓存(只缓存 temperature=0 的确定性请求)
-                        if use_cache and temperature == 0.0:
+
+                        # 空正文防线: 主推理模型被 reasoning_content 吃满输出时，自动降级快模型重试一次
+                        fast_fallback = config.get_llm_fast_model()
+                        if (
+                            not extract_first_text(data).strip()
+                            and fast_fallback
+                            and used_model != fast_fallback
+                        ):
+                            logger.warning(
+                                "Empty assistant text from model=%s (stage=%s, agent=%s); "
+                                "retrying once with fast model=%s",
+                                used_model,
+                                stage,
+                                agent_name,
+                                fast_fallback,
+                            )
+                            return await self.chat_completions(
+                                messages=messages,
+                                model=fast_fallback,
+                                temperature=temperature,
+                                max_tokens=max_tokens,
+                                use_cache=False,
+                                response_format=response_format,
+                                agent_name=agent_name,
+                                stage=stage,
+                            )
+
+                        # 写入缓存(只缓存 temperature=0 的确定性非空请求)
+                        if use_cache and temperature == 0.0 and extract_first_text(data).strip():
                             cache = get_llm_cache()
                             cache.set(
                                 messages=messages,

@@ -61,6 +61,10 @@ class Settings(BaseSettings):
     llm_api_key: str = Field(default="", description="LLM API Key")
     llm_base_url: str = Field(default="", description="LLM API 基础 URL")
     llm_model: str = Field(default="deepseek-v4-pro", description="LLM 模型名称")
+    llm_fast_model: str = Field(
+        default="",
+        description="轻量阶段快模型名称 (如 deepseek-v4.1-flash; 为空时全部走 llm_model)",
+    )
     llm_http_referer: str = Field(default="", description="LLM HTTP-Referer (可选)")
     llm_app_title: str = Field(default="", description="LLM X-Title (可选)")
     llm_resolve_ip: str = Field(default="", description="LLM API 固定 IP (可选)")

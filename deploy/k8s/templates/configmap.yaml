@@ -32,6 +32,7 @@ data:
   HITL_AUTO_APPROVE: {{ .Values.hitl.autoApprove | default "false" | quote }}
   LLM_BASE_URL: {{ .Values.llm.baseUrl | default "https://dashscope.aliyuncs.com/compatible-mode/v1" | quote }}
   LLM_MODEL: {{ .Values.llm.model | default "deepseek-v4-pro" | quote }}
+  LLM_FAST_MODEL: {{ .Values.llm.fastModel | default "" | quote }}
   LLM_HTTP_REFERER: {{ .Values.llm.httpReferer | default "" | quote }}
   LLM_APP_TITLE: {{ .Values.llm.appTitle | default "" | quote }}
   LLM_EMBEDDING_MODEL: {{ .Values.llm.embeddingModel | default "text-embedding-v4" | quote }}

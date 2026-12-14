@@ -270,3 +270,89 @@ def test_llm_judge_is_advisory_only_and_evaluator_defaults_disabled() -> None:
     ev = Evaluator()
     assert ev._llm_judge_enabled is False
     assert ev._llm_judge is None
+
+
+# ---------------------------------------------------------------------------
+# RED-06: Dual-model fast/reasoning routing + empty-content fallback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_dual_model_routing_and_empty_content_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+    from riskagent_backend.llm.llm_client import LlmClient, extract_first_text
+
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_MODEL", "deepseek-v4-pro")
+    monkeypatch.setenv("LLM_FAST_MODEL", "deepseek-v4.1-flash")
+
+    captured_payloads: list[dict] = []
+
+    def make_resp(content: str):
+        r = MagicMock()
+        r.status = 200
+        r.json = AsyncMock(
+            return_value={
+                "choices": [{"message": {"role": "assistant", "content": content}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            }
+        )
+        r.__aenter__ = AsyncMock(return_value=r)
+        r.__aexit__ = AsyncMock(return_value=None)
+        return r
+
+    responses = [
+        make_resp("fast ok"),
+        make_resp("pro ok"),
+        make_resp(""),  # Empty response on pro triggers fallback
+        make_resp("recovered by flash"),
+    ]
+
+    def fake_post(url, **kwargs):
+        captured_payloads.append(dict(kwargs.get("json") or {}))
+        return responses.pop(0)
+
+    mock_session = MagicMock()
+    mock_session.post = fake_post
+    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_session.__aexit__ = AsyncMock(return_value=None)
+
+    client = LlmClient(http_client=mock_session, base_url="https://dashscope.aliyuncs.com/compatible-mode/v1")
+
+    # 1. Lightweight stage -> deepseek-v4.1-flash with enable_thinking=False
+    r_fast = await client.chat_completions(
+        messages=[{"role": "user", "content": "critique plan"}],
+        use_cache=False,
+        agent_name="critic",
+        stage="critic",
+    )
+    assert extract_first_text(r_fast) == "fast ok"
+    assert captured_payloads[0]["model"] == "deepseek-v4.1-flash"
+    assert captured_payloads[0]["enable_thinking"] is False
+    assert "thinking" not in captured_payloads[0]
+
+    # 2. Orchestrator stage -> deepseek-v4-pro with deep thinking enabled
+    r_pro = await client.chat_completions(
+        messages=[{"role": "user", "content": "final synthesis"}],
+        use_cache=False,
+        agent_name="orchestrator",
+        stage="final_answer",
+    )
+    assert extract_first_text(r_pro) == "pro ok"
+    assert captured_payloads[1]["model"] == "deepseek-v4-pro"
+    assert captured_payloads[1]["thinking"] == {"type": "enabled"}
+    assert "enable_thinking" not in captured_payloads[1]
+
+    # 3. Empty content on pro automatically retries once with deepseek-v4.1-flash
+    r_rec = await client.chat_completions(
+        messages=[{"role": "user", "content": "complex synthesis"}],
+        use_cache=False,
+        agent_name="orchestrator",
+        stage="final_answer",
+    )
+    assert extract_first_text(r_rec) == "recovered by flash"
+    assert captured_payloads[2]["model"] == "deepseek-v4-pro"
+    assert captured_payloads[3]["model"] == "deepseek-v4.1-flash"
+    assert captured_payloads[3]["enable_thinking"] is False

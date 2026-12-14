@@ -140,6 +140,7 @@ llm:
   apiKey: ""
   baseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
   model: deepseek-v4-pro
+  fastModel: ""
   httpReferer: ""
   appTitle: ""
   embeddingModel: text-embedding-v4

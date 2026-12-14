@@ -118,6 +118,11 @@ def get_llm_model() -> str:
     return value or "deepseek-v4-pro"
 
 
+def get_llm_fast_model() -> str:
+    """获取轻量阶段快模型 ID;优先读 LLM_FAST_MODEL, 未设置时返回空字符串."""
+    return (get_settings().llm_fast_model or "").strip()
+
+
 def get_llm_http_referer() -> str:
     """获取 LLM HTTP-Referer(可选)."""
     return (get_settings().llm_http_referer or "").strip()

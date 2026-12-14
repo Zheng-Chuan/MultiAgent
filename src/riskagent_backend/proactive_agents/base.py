@@ -94,6 +94,128 @@ _CURRENT_RUN_SCRATCH: ContextVar[dict[str, Any] | None] = ContextVar(
     "_CURRENT_RUN_SCRATCH", default=None
 )
 
+_SEVERITY_RANKS: dict[str, int] = {
+    "info": 1,
+    "low": 1,
+    "warning": 2,
+    "medium": 2,
+    "high": 3,
+    "critical": 4,
+}
+
+
+def _severity_rank(level: str) -> int:
+    return _SEVERITY_RANKS.get(str(level or "").strip().lower(), 1)
+
+
+class ProactiveDispatchGuard:
+    """Deterministic pre-screen, cooldown, and daily dispatch cap for proactive monitors.
+
+    Prevents idle monitor polling from triggering unconstrained LLM workflows
+    by enforcing three zero-LLM gates before ``start_from_event()`` is called:
+    1. Minimum severity threshold (``PROACTIVE_MIN_SEVERITY``, default ``critical``).
+    2. Daily dispatch hard cap in UTC (``PROACTIVE_DAILY_MAX_DISPATCHES``, default ``20``).
+    3. Per-anomaly cooldown window (``PROACTIVE_COOLDOWN_SECONDS``, default ``3600``).
+    """
+
+    def __init__(
+        self,
+        *,
+        min_severity: str | None = None,
+        cooldown_seconds: float | None = None,
+        daily_max_dispatches: int | None = None,
+    ) -> None:
+        self._explicit_min_severity = min_severity
+        self._explicit_cooldown_seconds = cooldown_seconds
+        self._explicit_daily_max_dispatches = daily_max_dispatches
+        self._last_dispatched_at: dict[tuple[str, str, str, str], float] = {}
+        self._daily_date: str = ""
+        self._daily_count: int = 0
+
+    @property
+    def min_severity(self) -> str:
+        if self._explicit_min_severity is not None:
+            return str(self._explicit_min_severity).strip().lower() or "critical"
+        return os.getenv("PROACTIVE_MIN_SEVERITY", "critical").strip().lower() or "critical"
+
+    @property
+    def cooldown_seconds(self) -> float:
+        if self._explicit_cooldown_seconds is not None:
+            return max(0.0, float(self._explicit_cooldown_seconds))
+        raw = os.getenv("PROACTIVE_COOLDOWN_SECONDS", "3600").strip()
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return 3600.0
+
+    @property
+    def daily_max_dispatches(self) -> int:
+        if self._explicit_daily_max_dispatches is not None:
+            return max(0, int(self._explicit_daily_max_dispatches))
+        raw = os.getenv("PROACTIVE_DAILY_MAX_DISPATCHES", "20").strip()
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 20
+
+    def should_dispatch(
+        self,
+        *,
+        source: str,
+        metric_name: str,
+        severity: str,
+        alert_type: str = "system_error",
+        now: float | None = None,
+    ) -> tuple[bool, str]:
+        """Evaluate whether a proactive intention is permitted to dispatch an LLM workflow."""
+        ts = time.time() if now is None else float(now)
+        min_sev = self.min_severity
+        sev_norm = str(severity or "info").strip().lower() or "info"
+        if _severity_rank(sev_norm) < _severity_rank(min_sev):
+            return False, f"below_min_severity:{sev_norm}<{min_sev}"
+
+        utc_day = time.strftime("%Y-%m-%d", time.gmtime(ts))
+        if utc_day != self._daily_date:
+            self._daily_date = utc_day
+            self._daily_count = 0
+
+        daily_cap = self.daily_max_dispatches
+        if self._daily_count >= daily_cap:
+            return False, f"daily_cap_reached:{self._daily_count}/{daily_cap}"
+
+        key = (
+            str(source or "").strip(),
+            str(metric_name or "").strip(),
+            sev_norm,
+            str(alert_type or "system_error").strip(),
+        )
+        cooldown = self.cooldown_seconds
+        last_ts = self._last_dispatched_at.get(key)
+        if last_ts is not None and cooldown > 0 and (ts - last_ts) < cooldown:
+            remaining = max(0.0, cooldown - (ts - last_ts))
+            return False, f"cooldown_active:{remaining:.0f}s"
+
+        self._last_dispatched_at[key] = ts
+        self._daily_count += 1
+        return True, "allowed"
+
+
+_dispatch_guard: ProactiveDispatchGuard | None = None
+
+
+def get_proactive_dispatch_guard() -> ProactiveDispatchGuard:
+    """获取进程级 ProactiveDispatchGuard 单例."""
+    global _dispatch_guard
+    if _dispatch_guard is None:
+        _dispatch_guard = ProactiveDispatchGuard()
+    return _dispatch_guard
+
+
+def reset_proactive_dispatch_guard() -> None:
+    """重置 ProactiveDispatchGuard 单例（主要用于测试隔离）."""
+    global _dispatch_guard
+    _dispatch_guard = None
+
 
 
 def _effective_step_max_tokens(default_tokens: int) -> int:
@@ -598,8 +720,27 @@ class BaseProactiveAgent:
             self.update_intention_status(intention.intention_id, "executing")
             
             try:
-                # 如果有目标 Agent,发送消息
+                # 如果有目标 Agent, 先过确定性前置门控 (severity / cooldown / daily cap), 再发送事件
                 if intention.target_agent:
+                    tool_params = dict(intention.tool_params or {})
+                    allowed, reason = get_proactive_dispatch_guard().should_dispatch(
+                        source=str(tool_params.get("source") or self._name),
+                        metric_name=str(
+                            tool_params.get("metric_name") or intention.tool_name or ""
+                        ),
+                        severity=str(tool_params.get("severity") or "info"),
+                        alert_type=str(tool_params.get("alert_type") or "system_error"),
+                    )
+                    if not allowed:
+                        logger.info(
+                            "[%s] Suppressed proactive dispatch for %s (%s)",
+                            self._name,
+                            intention.intention_id,
+                            reason,
+                        )
+                        self.update_intention_status(intention.intention_id, "suppressed")
+                        continue
+
                     from riskagent_backend.orchestration.proactive_workflow import get_proactive_workflow
 
                     proactive_event = self._build_proactive_event(intention=intention)
@@ -1269,5 +1410,8 @@ __all__ = [
     "Intention",
     "ReActStep",
     "ProactiveAgentResult",
+    "ProactiveDispatchGuard",
+    "get_proactive_dispatch_guard",
+    "reset_proactive_dispatch_guard",
     "BaseProactiveAgent",
 ]

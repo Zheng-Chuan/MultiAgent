@@ -31,18 +31,24 @@ monitor_desk_exposure = _server.monitor_desk_exposure
 get_service_metrics = _server.get_service_metrics
 start_proactive_monitors = _server.start_proactive_monitors
 stop_proactive_monitors = _server.stop_proactive_monitors
+start_cron_scheduler = _server.start_cron_scheduler
+stop_cron_scheduler = _server.stop_cron_scheduler
 
 logger = logging.getLogger(__name__)
 
 
 def _run_proactive_monitors_in_thread() -> None:
-    """在后台线程中启动并运行常驻感知守护进程 (P0)."""
+    """在后台线程中启动并运行常驻感知守护进程与 Cron 调度器."""
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        loop.run_until_complete(start_proactive_monitors())
-        logger.info("Proactive monitors started in background thread")
-        loop.run_forever()  # 保持事件循环运行，monitors 持续工作
+        if not _server.is_proactive_monitors_disabled():
+            loop.run_until_complete(start_proactive_monitors())
+            logger.info("Proactive monitors started in background thread")
+        if _server.is_cron_scheduler_enabled():
+            loop.run_until_complete(start_cron_scheduler())
+            logger.info("Cron scheduler started in background thread")
+        loop.run_forever()  # 保持事件循环运行，monitors/cron 持续工作
     except Exception as e:
         logger.exception(f"Proactive monitor thread error: {e}")
     finally:
@@ -72,17 +78,21 @@ def main() -> None:
     if mount_path is not None:
         mount_path = mount_path.strip() or None
 
-    # P0: 在后台线程中启动常驻感知守护进程
-    if _server.is_proactive_monitors_disabled():
+    # P0: 在后台线程中启动常驻感知守护进程与可选 Cron 调度器
+    monitors_enabled = not _server.is_proactive_monitors_disabled()
+    cron_enabled = _server.is_cron_scheduler_enabled()
+    if not monitors_enabled:
         logger.info("Proactive monitors disabled by DISABLE_PROACTIVE_MONITORS")
-    else:
+    if not cron_enabled:
+        logger.info("Cron scheduler disabled by ENABLE_CRON_SCHEDULER")
+    if monitors_enabled or cron_enabled:
         monitor_thread = threading.Thread(
             target=_run_proactive_monitors_in_thread,
             daemon=True,
             name="proactive-monitor",
         )
         monitor_thread.start()
-        logger.info("Proactive monitor thread started")
+        logger.info("Background runtime thread started (monitors=%s, cron=%s)", monitors_enabled, cron_enabled)
 
     if transport == "sse":
         mcp.run(transport="sse", mount_path=mount_path)

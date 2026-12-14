@@ -9,7 +9,7 @@
 - **登记范围**：仅收录经源码/配置逐条核实、可复现证据的缺陷。
 - **修复策略**：本批缺陷的代码修复由项目维护者后续自行处理；本文件仅负责如实登记，不代改代码逻辑。
 - **发现轮次**：KI-001~012 共 12 条于 **2026-09-03 第三轮文档诚实性审计**中核实登记；KI-013 于 **2026-09-04 影响面评审**新增。
-- **状态口径**：本批次已于 **2026-12-06** 修复 `KI-002`~`KI-013`（其中 `KI-002`~`KI-010`、`KI-012`、`KI-013` 于 commit `b0bc49e` 及其 CI/部署收尾完成，`KI-011` 于同日云端复现并归档评测报告与真实 DeepSeek Prefix-Cache 探针闭合）；`KI-001`（`CronManager` 生产入口未挂载）仍为**未修复**。
+- **状态口径**：本批次已于 **2026-12-06** 修复 `KI-002`~`KI-013`（其中 `KI-002`~`KI-010`、`KI-012`、`KI-013` 于 commit `b0bc49e` 及其 CI/部署收尾完成，`KI-011` 于同日云端复现并归档评测报告与真实 DeepSeek Prefix-Cache 探针闭合）；`KI-001`（`CronManager` 生产入口挂载）已于 **2026-12-14** 在 [server.py](../src/riskagent_backend/server.py) 与 [main.py](../main.py) 完成接入（通过 `ENABLE_CRON_SCHEDULER` 控制开关并暴露只读 `/cron/status`）。
 
 ---
 
@@ -17,7 +17,7 @@
 
 | ID | 严重度 | 标题 | 状态 |
 |----|--------|------|------|
-| [KI-001](#ki-001) | High | 调度链路未挂载（CronManager 生产入口缺失） | 未修复 |
+| [KI-001](#ki-001) | High | 调度链路未挂载（CronManager 生产入口缺失） | 已修复（2026-12-14：`server.py` 与 `main.py` 接入 `start_cron_scheduler` / `run_cron_triggered_workflow` 与 `/cron/status`） |
 | [KI-002](#ki-002) | High | Skill Chroma 向量通道未注入（语义检索恒走词袋） | 已修复（commit `b0bc49e`，2026-12-06） |
 | [KI-003](#ki-003) | High | 补救动作绕过治理（无五道关卡/无 receipt/工具缺失） | 已修复（commit `b0bc49e`，2026-12-06；`governed_advisory` 经 `tool_executor` 出具 receipt，容器重启类外部工具仍未新增） |
 | [KI-004](#ki-004) | Medium | remediation Skill 沉淀仅内存（重启丢失） | 已修复（commit `b0bc49e`，2026-12-06） |
@@ -37,7 +37,7 @@
 ## KI-001 · 调度链路未挂载（CronManager 生产入口缺失）
 
 - **严重度**：High
-- **状态**：未修复
+- **状态**：已修复（2026-12-14：`src/riskagent_backend/server.py` 新增 `ENABLE_CRON_SCHEDULER` 开关、`start_cron_scheduler()` / `stop_cron_scheduler()` / `get_cron_manager()`、`set_trigger_callback(_on_cron_trigger)` -> `get_proactive_workflow().run_cron_triggered_workflow(cron_task)` 及只读路由 `/cron/status`；`main.py` 后台运行时线程在 `ENABLE_CRON_SCHEDULER=true` 时独立启动调度器，不依赖 `DISABLE_PROACTIVE_MONITORS`）
 - **发现轮次**：2026-09-03 第三轮审计
 
 ### 现象与证据

@@ -7,6 +7,7 @@ RiskAgent-BackEnd 服务端
 from __future__ import annotations
 
 import json
+import os
 import signal
 import time
 from pathlib import Path
@@ -41,6 +42,7 @@ from riskagent_backend.proactive_agents import (
     ProactiveSystemEngineerAgent,
     ProactiveRiskAnalystAgent,
 )
+from riskagent_backend.scheduling.cron_manager import CronManager, CronTask
 import asyncio
 import logging
 
@@ -112,6 +114,71 @@ async def stop_proactive_monitors() -> None:
 def get_proactive_monitors() -> list:
     """获取当前运行的 proactive agents 列表（用于测试和监控）."""
     return _proactive_agents
+
+
+# Cron 调度器生产挂载 (KI-001 修复, 默认关闭, 通过 ENABLE_CRON_SCHEDULER=true 启用)
+_cron_manager: CronManager | None = None
+
+
+def is_cron_scheduler_enabled() -> bool:
+    """检查是否启用生产 Cron 调度器 (ENABLE_CRON_SCHEDULER)."""
+    return os.getenv("ENABLE_CRON_SCHEDULER", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def get_cron_manager() -> CronManager | None:
+    """获取当前 CronManager 实例."""
+    return _cron_manager
+
+
+async def _on_cron_trigger(cron_task: CronTask) -> None:
+    from riskagent_backend.orchestration.proactive_workflow import get_proactive_workflow
+
+    await get_proactive_workflow().run_cron_triggered_workflow(cron_task)
+
+
+async def start_cron_scheduler() -> CronManager | None:
+    """启动 CronManager 后台调度器并挂载统一工作流回调."""
+    global _cron_manager
+    if not is_cron_scheduler_enabled():
+        logger.info("Cron scheduler disabled by ENABLE_CRON_SCHEDULER")
+        return None
+    if _cron_manager is not None and _cron_manager.is_running:
+        logger.warning("Cron scheduler already running")
+        return _cron_manager
+    if _cron_manager is None:
+        _cron_manager = CronManager()
+        _cron_manager.set_trigger_callback(_on_cron_trigger)
+    await _cron_manager.start()
+    logger.info("Started CronManager background scheduler")
+    return _cron_manager
+
+
+async def stop_cron_scheduler() -> None:
+    """停止 CronManager 后台调度器."""
+    global _cron_manager
+    if _cron_manager is not None:
+        await _cron_manager.stop()
+        _cron_manager = None
+        logger.info("CronManager background scheduler stopped")
+
+
+@mcp.custom_route("/cron/status", methods=["GET"], include_in_schema=False)
+async def cron_status_endpoint(request: Request) -> Response:
+    """返回 Cron 调度器运行状态与已注册任务数量 (只读)."""
+    del request
+    tasks_count = len(await _cron_manager.list_tasks()) if _cron_manager is not None else 0
+    return JSONResponse(
+        {
+            "enabled": is_cron_scheduler_enabled(),
+            "running": bool(_cron_manager and _cron_manager.is_running),
+            "tasks_count": tasks_count,
+        }
+    )
 
 
 @mcp.custom_route("/health", methods=["GET"], include_in_schema=False)

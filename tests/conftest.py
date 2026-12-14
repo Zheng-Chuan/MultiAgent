@@ -155,6 +155,24 @@ def reset_memory_store():
         pass
 
 
+@pytest.fixture(autouse=True, scope="function")
+def _reset_proactive_dispatch_guard():
+    """在每个测试前后重置 ProactiveDispatchGuard, 避免跨测试冷却期串扰."""
+    try:
+        from riskagent_backend.proactive_agents.base import reset_proactive_dispatch_guard
+
+        reset_proactive_dispatch_guard()
+    except Exception:
+        pass
+    yield
+    try:
+        from riskagent_backend.proactive_agents.base import reset_proactive_dispatch_guard
+
+        reset_proactive_dispatch_guard()
+    except Exception:
+        pass
+
+
 def pytest_sessionfinish(session, exitstatus):
     try:
         from riskagent_backend.data_access.mysql_engine import dispose_engine

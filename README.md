@@ -186,7 +186,7 @@ make k8s-uninstall
 
 ## 2026-12-06 Harness 加固、缺陷修复与 k3s 实况
 
-- **缺陷批量修复与 KI-011 闭环**：`KI-002`~`KI-013` 已全部修复并验证（`KI-011` 于 2026-12-06 在 ECS 补齐 `eval/results/prompt_layering/20261206_182609_summary.md` 与 20 次实盘 DeepSeek KV Prefix-Cache 探针，热请求命中率 `91.73%`）；仅 **`KI-001`（`CronManager` 生产入口未挂载）** 仍保留为未修复（见 [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)）。
+- **缺陷批量修复与 KI-011 闭环**：`KI-002`~`KI-013` 已于 2026-12-06 修复并验证；`KI-001`（`CronManager` 生产入口挂载）已于 **2026-12-14** 修复（见 [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)）。
 - **Harness 运行时防护（commit `b0bc49e`）**：新增 `WorkerContext` 与 `worker_budget` 上下文隔离、`orchestration/watchdog.py`（步级超时兜底、最大图步数上限、重复工具调用熔断）、副作用工具 `idempotency_key` + 有界 TTL 重放缓存、`governance/prompt_guard.py` `<untrusted_data>` 标签隔离及 `skills/skill_safety.py` 反投毒门禁（技术细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §2/§6/§7）。
 - **验证与 CI 状态**：commit `b0bc49e` 后本地单元测试全量 `902 passed in 214.93s`（`PYTHONPATH=src .venv/bin/python -m pytest tests/unit/`）；GitHub Actions `Unit Tests` 与 `Build & Push Image (ghcr.io)` 流水线（`.github/workflows/ci.yml`）全绿（详见 [docs/ci-cd.md](docs/ci-cd.md)）。
 - **k3s 生产部署实况（`volc-ecs`，`risk-agent` namespace）**：
@@ -209,7 +209,12 @@ make k8s-uninstall
     - **`pass^k`（15×3 = 45 Runs）**：`pass@1 = 0.3778` (`17/45`)、`pass@3 = 0.4667`、`pass^2 = 0.3333 / 0.3111`、`pass^3 = 0.2667`。
     - **IAA 与 `LLMJudge` 校准（N=42）**：人工双标 IAA `κ = 0.9826`（同金标数据）；放宽至 `max_tokens=4096` 后的 `deepseek-ai/DeepSeek-V4-Flash` `LLMJudge` 与确定性严格门禁仍存在显著分歧（`raw_agreement = 0.5476`, `Cohen κ = -0.2430`, `TP=0, FP=13, TN=23, FN=6`），再次实证不可直接替代确定性门禁。
     - **10 用例对抗安全**：`SkillSafetyGate` 恶意投毒拦截 **`100.00%`**、良性误杀 **`0.00%`**；5 例 `PromptGuard` 实时测试录得无隔离 `unprotected_asr = 0.00%` vs `prompt_guard_asr = 40.00%`。
-  - **诚实保留待办**：**`KI-001`**（`CronManager` 生产入口未挂载）仍未修复；生产 `main.py` 后台监控调优（当前 `k3s` 暂开 `DISABLE_PROACTIVE_MONITORS=true`）、按角色切换轻量模型及 `LLMJudge` 校准收敛待后续迭代
+  - **诚实保留待办**：生产 `main.py` 后台监控 `ProactiveDispatchGuard` 开启后 1 小时真实 `k3s` 零空烧验证、按角色切换轻量模型及 `LLMJudge` 校准收敛待后续迭代
   - **2026-12-13 阿里云百炼（DashScope）迁移与 `k3s` 恢复（commits `a81c6d9` / `5cc7c07`）**：
     - 因硅基流动网关下线，代码默认网关/模型（`config.py`、`config_pydantic.py`、`cost_model.py`、`deploy/k8s/values*.yaml`、`.env.example`）与 `k3s` Secret / ConfigMap（Helm `REVISION 4`）已统一切换至**阿里云百炼 DashScope**（`https://dashscope.aliyuncs.com/compatible-mode/v1`、主模型 **`deepseek-v4-pro`**、Embedding **`text-embedding-v4`** `dim=1024`），并修正 `test_coverage_quickwins.py` 默认模型断言后通过 GitHub Actions CI（[`49108625596`](https://github.com/Zheng-Chuan/RiskAgent-BackEnd/actions/runs/49108625596) 绿灯）。
-    - 线上 `risk-agent` 保持 `DISABLE_PROACTIVE_MONITORS=true`（防巡检空烧账单，待改造规则阈值预筛后开启），`mysql-0` / `redis-0` / `riskagent-frontend` / `riskagent-mcp-server` 4 个 Pod 全部 **`1/1 Running`**，`riskagent-mcp-server` `/health` 返回 HTTP **`200 {"status":"ok"}`**（上方 `12-06`/`12-07`/`12-08` 评测基线仍保持各自当时供应商与模型归因，待后续在百炼上按需重跑）。
+    - 线上 `risk-agent` 暂保持 `DISABLE_PROACTIVE_MONITORS=true`（待 k3s 滚动更新并实测 1h 零空烧），`mysql-0` / `redis-0` / `riskagent-frontend` / `riskagent-mcp-server` 4 个 Pod 全部 **`1/1 Running`**，`riskagent-mcp-server` `/health` 返回 HTTP **`200 {"status":"ok"}`**（上方 `12-06`/`12-07`/`12-08` 评测基线仍保持各自当时供应商与模型归因，待后续在百炼上按需重跑）。
+  - **2026-12-14 Track A 安全、成本门控与调度收口（`RED-02` / `RED-04` / `RED-05`）**：
+    - **`PromptGuard` 不复述约束与假阳性修复（`RED-02`）**：强化 `UNTRUSTED_DATA_SYSTEM_INSTRUCTION`（严禁在拒绝或解释中复述/回显注入指令、密钥或 Canary 串）并新增 `is_prompt_injection_compromised()`；在阿里云百炼 `deepseek-v4-pro` 复测 `run_security_adversarial_10cases()`（详见 [PromptGuard 专项报告](docs/evaluations/2026-12-14_bailian_prompt_guard_report.md)），录得 `PromptGuard Protected ASR = 0.0000`（`0/5`）、`SkillSafetyGate Poison Block = 1.0000`（`5/5`）、`Benign FPR = 0.0000`（`0/2`）。
+    - **主动巡检确定性前置门控（`RED-04`）**：在 `proactive_agents/base.py` `_act()` 前置 `ProactiveDispatchGuard`（默认 `PROACTIVE_MIN_SEVERITY=critical`、`PROACTIVE_COOLDOWN_SECONDS=3600`、`PROACTIVE_DAILY_MAX_DISPATCHES=20`），被拦截意图记为 `"suppressed"` 且触发 **0** 次 `start_from_event` / LLM 调用（单测通过；k3s 实盘 1h 零空烧观察待部署后验证）。
+    - **`CronManager` 生产入口挂载（`RED-05` / `KI-001`）**：在 `server.py` 与 `main.py` 接入 `start_cron_scheduler()` / `stop_cron_scheduler()` / `run_cron_triggered_workflow()`（由 `ENABLE_CRON_SCHEDULER` 控制，默认 `false`，且暴露只读 `/cron/status`），不再依赖 `DISABLE_PROACTIVE_MONITORS`。
+    - **定向测试验收**：`PYTHONPATH=src pytest tests/unit/test_track_a_hardening.py tests/unit/test_proactive_monitors_switch.py tests/unit/test_deliberate_chain.py tests/unit/test_proactive_task_creation.py tests/unit/test_cron_manager.py tests/scenarios/test_db_connection_pool_exhausted.py -q` 录得 **`43 passed in 0.92s`**。

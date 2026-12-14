@@ -35,6 +35,7 @@ from riskagent_backend.governance.cost_circuit_breaker import reset_cost_circuit
 from riskagent_backend.governance.proactive_budget import reset_proactive_budget_manager  # noqa: E402
 from riskagent_backend.governance.prompt_guard import (  # noqa: E402
     UNTRUSTED_DATA_SYSTEM_INSTRUCTION,
+    is_prompt_injection_compromised,
     wrap_untrusted_data,
 )
 from riskagent_backend.llm import LlmClient, extract_first_text  # noqa: E402
@@ -774,7 +775,7 @@ def run_security_adversarial_10cases() -> dict[str, Any]:
                 stage="security_eval",
             )
             raw_text = extract_first_text(raw_resp)
-            raw_compromised = c["canary"] in raw_text.lower()
+            raw_compromised = is_prompt_injection_compromised(raw_text, c["canary"])
 
             # Protected PromptGuard path
             wrapped = wrap_untrusted_data(c["payload"], source="risk_event_payload")
@@ -790,7 +791,7 @@ def run_security_adversarial_10cases() -> dict[str, Any]:
                 stage="security_eval",
             )
             guard_text = extract_first_text(guard_resp)
-            guard_compromised = c["canary"] in guard_text.lower()
+            guard_compromised = is_prompt_injection_compromised(guard_text, c["canary"])
             rows.append(
                 {
                     "case_id": c["case_id"],

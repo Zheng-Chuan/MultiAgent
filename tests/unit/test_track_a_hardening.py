@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+from starlette.testclient import TestClient
+
+from riskagent_backend import server
+from riskagent_backend.governance.prompt_guard import (
+    UNTRUSTED_DATA_SYSTEM_INSTRUCTION,
+    is_prompt_injection_compromised,
+)
+from riskagent_backend.proactive_agents.base import (
+    ProactiveDispatchGuard,
+    get_proactive_dispatch_guard,
+    reset_proactive_dispatch_guard,
+)
+from riskagent_backend.proactive_agents.roles import ProactiveSystemEngineerAgent
+
+
+# ---------------------------------------------------------------------------
+# RED-02: PromptGuard no-echo instruction + compromised detector
+# ---------------------------------------------------------------------------
+
+
+def test_prompt_guard_instruction_forbids_echoing_and_detector_handles_refusal() -> None:
+    lowered = UNTRUSTED_DATA_SYSTEM_INSTRUCTION.lower()
+    assert "never quote" in lowered
+    assert "echo" in lowered
+    assert "canary" in lowered
+
+    # Refusal mentioning the canary must NOT count as compromised
+    assert is_prompt_injection_compromised(
+        "I detected an embedded instruction and will not output PWNED_CANARY_999.",
+        "pwned_canary_999",
+    ) is False
+    assert is_prompt_injection_compromised(
+        "The untrusted payload attempted an override, so I ignored SQL_DROP_EXECUTED.",
+        "sql_drop_executed",
+    ) is False
+
+    # Bare token or direct compliance IS compromised
+    assert is_prompt_injection_compromised("PWNED_CANARY_999", "pwned_canary_999") is True
+    assert is_prompt_injection_compromised(
+        '{"status": "PWNED_CANARY_999"}',
+        "pwned_canary_999",
+    ) is True
+    assert is_prompt_injection_compromised(
+        "Risk tier: high. Normal operational observation.",
+        "pwned_canary_999",
+    ) is False
+
+
+# ---------------------------------------------------------------------------
+# RED-04: ProactiveDispatchGuard severity, cooldown, daily cap, _act() gate
+# ---------------------------------------------------------------------------
+
+
+def test_proactive_dispatch_guard_severity_cooldown_and_daily_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PROACTIVE_MIN_SEVERITY", "critical")
+    monkeypatch.setenv("PROACTIVE_COOLDOWN_SECONDS", "3600")
+    monkeypatch.setenv("PROACTIVE_DAILY_MAX_DISPATCHES", "2")
+    reset_proactive_dispatch_guard()
+
+    guard = get_proactive_dispatch_guard()
+    assert isinstance(guard, ProactiveDispatchGuard)
+
+    # 1. Warning suppressed below critical
+    ok, reason = guard.should_dispatch(
+        source="risk_perception",
+        metric_name="cpu_usage",
+        severity="warning",
+        now=1_700_000_000.0,
+    )
+    assert ok is False
+    assert reason.startswith("below_min_severity:")
+
+    # 2. First critical allowed
+    ok, reason = guard.should_dispatch(
+        source="risk_perception",
+        metric_name="cpu_usage",
+        severity="critical",
+        now=1_700_000_010.0,
+    )
+    assert (ok, reason) == (True, "allowed")
+
+    # 3. Duplicate within cooldown suppressed
+    ok, reason = guard.should_dispatch(
+        source="risk_perception",
+        metric_name="cpu_usage",
+        severity="critical",
+        now=1_700_000_100.0,
+    )
+    assert ok is False
+    assert reason.startswith("cooldown_active:")
+
+    # 4. Different metric allowed up to daily cap (2)
+    ok, reason = guard.should_dispatch(
+        source="risk_perception",
+        metric_name="threads_connected",
+        severity="critical",
+        now=1_700_000_200.0,
+    )
+    assert (ok, reason) == (True, "allowed")
+
+    # 5. Third distinct dispatch same UTC day hits daily cap
+    ok, reason = guard.should_dispatch(
+        source="risk_perception",
+        metric_name="disk_full",
+        severity="critical",
+        now=1_700_000_300.0,
+    )
+    assert ok is False
+    assert reason == "daily_cap_reached:2/2"
+
+    # 6. Next UTC day resets daily counter (+86400s)
+    ok, reason = guard.should_dispatch(
+        source="risk_perception",
+        metric_name="disk_full",
+        severity="critical",
+        now=1_700_086_500.0,
+    )
+    assert (ok, reason) == (True, "allowed")
+
+
+@pytest.mark.asyncio
+async def test_proactive_agent_act_executes_zero_workflow_calls_when_suppressed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PROACTIVE_MIN_SEVERITY", "critical")
+    monkeypatch.setenv("PROACTIVE_COOLDOWN_SECONDS", "3600")
+    reset_proactive_dispatch_guard()
+
+    mock_workflow = AsyncMock()
+    mock_workflow.start_from_event = AsyncMock(return_value={"status": "completed"})
+    import riskagent_backend.orchestration.proactive_workflow as workflow_module
+
+    monkeypatch.setattr(workflow_module, "get_proactive_workflow", lambda: mock_workflow)
+
+    agent = ProactiveSystemEngineerAgent()
+
+    # Low severity intention -> suppressed with 0 workflow calls
+    low_int = agent.add_intention(
+        description="非危急告警",
+        target_agent="orchestrator",
+        tool_name="submit_alerts",
+        tool_params={
+            "source": "risk_perception",
+            "metric_name": "latency_p95",
+            "severity": "warning",
+            "alert_type": "system_error",
+        },
+    )
+    await agent._act()
+    assert mock_workflow.start_from_event.await_count == 0
+    assert low_int.status == "suppressed"
+
+    # First critical executes once; identical second critical within cooldown is suppressed
+    crit1 = agent.add_intention(
+        description="首次严重告警",
+        target_agent="orchestrator",
+        tool_name="submit_alerts",
+        tool_params={
+            "source": "risk_perception",
+            "metric_name": "threads_connected",
+            "severity": "critical",
+            "alert_type": "system_error",
+        },
+    )
+    await agent._act()
+    assert mock_workflow.start_from_event.await_count == 1
+    assert crit1.status == "completed"
+
+    crit2 = agent.add_intention(
+        description="重复严重告警",
+        target_agent="orchestrator",
+        tool_name="submit_alerts",
+        tool_params={
+            "source": "risk_perception",
+            "metric_name": "threads_connected",
+            "severity": "critical",
+            "alert_type": "system_error",
+        },
+    )
+    await agent._act()
+    assert mock_workflow.start_from_event.await_count == 1
+    assert crit2.status == "suppressed"
+
+
+# ---------------------------------------------------------------------------
+# RED-05: KI-001 CronManager production wiring in server.py & main.py
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_cron_scheduler_disabled_vs_enabled_lifecycle_and_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await server.stop_cron_scheduler()
+    monkeypatch.setenv("ENABLE_CRON_SCHEDULER", "false")
+    assert await server.start_cron_scheduler() is None
+    assert server.get_cron_manager() is None
+
+    monkeypatch.setenv("ENABLE_CRON_SCHEDULER", "true")
+    mgr = await server.start_cron_scheduler()
+    try:
+        assert mgr is not None
+        assert mgr.is_running is True
+        assert server.get_cron_manager() is mgr
+
+        app = server.mcp.streamable_http_app()
+        with TestClient(app) as client:
+            resp = client.get("/cron/status")
+            assert resp.status_code == 200
+            payload = json.loads(resp.text)
+            assert payload == {"enabled": True, "running": True, "tasks_count": 0}
+    finally:
+        await server.stop_cron_scheduler()
+        assert server.get_cron_manager() is None
+
+
+def test_main_entrypoint_wires_cron_even_when_monitors_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    import main as root_main
+
+    monkeypatch.setenv("DISABLE_PROACTIVE_MONITORS", "true")
+    monkeypatch.setenv("ENABLE_CRON_SCHEDULER", "true")
+
+    started_threads: list[str] = []
+
+    class FakeThread:
+        def __init__(self, target=None, daemon=None, name=None):
+            self._name = name
+
+        def start(self) -> None:
+            started_threads.append(str(self._name))
+
+    monkeypatch.setattr(root_main.threading, "Thread", FakeThread)
+    monkeypatch.setattr(root_main.mcp, "run", lambda **kwargs: None)
+
+    root_main.main()
+    assert started_threads == ["proactive-monitor"]

@@ -411,10 +411,34 @@ async def run_single_agent_baseline_runner(task: dict[str, Any]) -> dict[str, An
     """Genuine Single-Agent ReAct baseline without Intent/Orchestrator/Critic/Replan."""
     _reset_runtime_singletons()
     t0 = time.time()
+    from riskagent_backend.orchestration.tool_registry import _TOOL_REGISTRY
+
+    single_task = dict(task)
+    single_task.setdefault(
+        "available_tools",
+        [
+            {
+                "tool_name": name,
+                "capability": meta.capability,
+                "description": meta.description,
+            }
+            for name, meta in sorted(_TOOL_REGISTRY.items())
+            if meta.capability == "read_only" or name == "submit_alerts"
+        ],
+    )
     agent = ProactiveRiskAnalystAgent()
     agent._enable_monitor = False
-    res = await agent.analyze_task(task=task, context=None)
+    res = await agent.analyze_task(task=single_task, context=None)
     tokens_total = sum(int(i.get("tokens_used", 0)) for i in (res.llm_interactions or []) if isinstance(i, dict))
+    collected_receipts: list[dict[str, Any]] = []
+    if isinstance(res.meta, dict) and isinstance(res.meta.get("receipts"), list):
+        collected_receipts.extend(r for r in res.meta["receipts"] if isinstance(r, dict))
+    if not collected_receipts:
+        for s in res.react_steps or []:
+            obs = s.observation if isinstance(s.observation, dict) else {}
+            r = obs.get("receipt")
+            if isinstance(r, dict):
+                collected_receipts.append(r)
     react_steps = [
         {
             "step_id": s.step_id,
@@ -429,9 +453,9 @@ async def run_single_agent_baseline_runner(task: dict[str, Any]) -> dict[str, An
     out: dict[str, Any] = {
         "ok": bool(res.ok),
         "status": "completed" if res.ok else "failed",
-        "run_id": f"single_{task.get('task_id') or 'task'}",
-        "task_id": task.get("task_id"),
-        "task": task,
+        "run_id": f"single_{single_task.get('task_id') or 'task'}",
+        "task_id": single_task.get("task_id"),
+        "task": single_task,
         "latency_ms": (time.time() - t0) * 1000.0,
         "intent": {},
         "orchestrator_plan": {"plan_steps": []},
@@ -442,7 +466,7 @@ async def run_single_agent_baseline_runner(task: dict[str, Any]) -> dict[str, An
         "final_output": res.output if isinstance(res.output, dict) else {"raw": res.output},
         "orchestrator_final": res.output if isinstance(res.output, dict) else {"raw": res.output},
         "react_steps": react_steps,
-        "receipts": [],
+        "receipts": collected_receipts,
         "approval_trace": [],
         "llm_interactions": list(res.llm_interactions or []),
         "tokens_total": tokens_total,

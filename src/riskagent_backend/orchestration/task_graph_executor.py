@@ -665,8 +665,20 @@ class TaskGraphExecutor:
                 continue
             command_id = receipt.get("command_id")
             if isinstance(command_id, str) and command_id:
+                tool_name = receipt.get("tool_name")
+                outputs = receipt.get("outputs") if receipt.get("outputs") is not None else receipt.get("output")
+                summary_text = f"tool {tool_name} completed cmd:{command_id}"
+                if outputs is not None:
+                    try:
+                        compact = json.dumps(outputs, ensure_ascii=False)
+                    except Exception:
+                        compact = str(outputs)
+                    if compact:
+                        summary_text = f"{summary_text} -> {compact[:500]}"
                 node_outputs[command_id] = {
-                    "summary": f"tool {receipt.get('tool_name')} completed cmd:{command_id}",
+                    "summary": summary_text,
+                    "tool_name": tool_name,
+                    "tool_result": outputs,
                     "receipt_command_ids": [command_id],
                 }
         return self._node_executor._build_finalize_output(

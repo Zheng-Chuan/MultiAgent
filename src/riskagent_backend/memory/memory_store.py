@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from dataclasses import dataclass
@@ -77,6 +78,29 @@ class MemoryStore(MemoryWriteOperationsMixin):
         self._redis = None
         self._semantic_index = self._semantic.index
         self._initialized = False
+        self._use_local_fallback = False
+        self._fallback_lists: dict[str, list[str]] = {}
+        self._fallback_contexts: dict[str, dict[str, Any]] = {}
+        self._fallback_event_index: dict[str, list[str]] = {}
+        self._fallback_summaries: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def _is_redis_conn_error(exc: Exception) -> bool:
+        try:
+            import redis.exceptions as redis_exc
+            if isinstance(exc, redis_exc.RedisError):
+                return True
+        except Exception:
+            pass
+        return isinstance(exc, (OSError, ConnectionError, TimeoutError))
+
+    def _activate_local_fallback(self, reason: Exception | str) -> None:
+        if not self._use_local_fallback:
+            logging.getLogger(__name__).warning(
+                "[MemoryStore] Redis unavailable (%s); activating process-local in-memory fallback",
+                reason,
+            )
+            self._use_local_fallback = True
 
     @property
     def persistence(self) -> PersistenceBackend:
@@ -99,14 +123,22 @@ class MemoryStore(MemoryWriteOperationsMixin):
         )
 
     async def _ensure_connected(self):
-        """确保 Redis 连接(向后兼容)."""
+        """确保 Redis 连接(向后兼容). 若 Redis 不可用则返回 None 并启用进程内内存降级."""
+        if self._use_local_fallback and self._redis is None:
+            return None
         # 支持测试直接设置 store._redis = mock_redis
         if self._redis is not None and self._backend._redis is None:
             self._backend._redis = self._redis
             return self._redis
-        r = await self._backend.ensure_connected()
-        self._redis = r
-        return r
+        try:
+            r = await self._backend.ensure_connected()
+            self._redis = r
+            return r
+        except Exception as exc:
+            if self._is_redis_conn_error(exc):
+                self._activate_local_fallback(exc)
+                return None
+            raise
 
     # ==================== 短期工作记忆 ====================
 
@@ -152,11 +184,27 @@ class MemoryStore(MemoryWriteOperationsMixin):
         ttl_seconds = self._ttl_engine.get_ttl_seconds(nd)
         effective_ttl = ttl if ttl is not None else (ttl_seconds if ttl_seconds is not None else self._config.default_ttl)
 
-        # 存储到 Redis List
+        # 存储到 Redis List (或本地内存降级)
         entry_json = json.dumps(nd, ensure_ascii=False)
-        await self._backend.append_to_list(
-            key, entry_json, max_len=self._config.max_list_len, ttl=effective_ttl,
-        )
+        conn = await self._ensure_connected()
+        if conn is None or self._use_local_fallback:
+            arr = self._fallback_lists.setdefault(key, [])
+            arr.insert(0, entry_json)
+            if len(arr) > self._config.max_list_len:
+                del arr[self._config.max_list_len :]
+        else:
+            try:
+                await self._backend.append_to_list(
+                    key, entry_json, max_len=self._config.max_list_len, ttl=effective_ttl,
+                )
+            except Exception as exc:
+                if not self._is_redis_conn_error(exc):
+                    raise
+                self._activate_local_fallback(exc)
+                arr = self._fallback_lists.setdefault(key, [])
+                arr.insert(0, entry_json)
+                if len(arr) > self._config.max_list_len:
+                    del arr[self._config.max_list_len :]
 
         # 异步索引到长期语义记忆
         if scope == "shared":
@@ -165,7 +213,7 @@ class MemoryStore(MemoryWriteOperationsMixin):
         # 异步落盘到 MySQL (fire-and-forget, 不阻塞主流程)
         # 只有 long_term 和 permanent 级别的记忆需要落盘
         # 通过 spawn_background_task 保持强引用, 防止 Task 被 GC 导致落盘静默丢失
-        if self._ttl_engine.should_persist(nd):
+        if self._ttl_engine.should_persist(nd) and not self._use_local_fallback:
             spawn_background_task(
                 self.persistence.persist_memory_entry(nd),
                 name=f"persist_memory:{nd.get('memory_id') or 'unknown'}",
@@ -198,7 +246,7 @@ class MemoryStore(MemoryWriteOperationsMixin):
         Returns:
             记忆条目列表(按时间倒序)
         """
-        await self._ensure_connected()
+        conn = await self._ensure_connected()
 
         # 确定查询 key
         if scope == "private":
@@ -207,7 +255,16 @@ class MemoryStore(MemoryWriteOperationsMixin):
             key = "shared:memory"
 
         # 获取列表
-        entries_json = await self._backend.list_from_key(key, limit=limit * 2)
+        if conn is None or self._use_local_fallback:
+            entries_json = list(self._fallback_lists.get(key, []))[: limit * 2]
+        else:
+            try:
+                entries_json = await self._backend.list_from_key(key, limit=limit * 2)
+            except Exception as exc:
+                if not self._is_redis_conn_error(exc):
+                    raise
+                self._activate_local_fallback(exc)
+                entries_json = list(self._fallback_lists.get(key, []))[: limit * 2]
 
         # 解析并过滤
         results: list[dict[str, Any]] = []
@@ -368,35 +425,100 @@ class MemoryStore(MemoryWriteOperationsMixin):
 
     async def save_run_context(self, run_id: str, event_id: str, data: dict[str, Any]) -> None:
         """保存运行上下文(原 ContextStore 功能)."""
-        await self._ensure_connected()
-        await self._backend.save_run_context(run_id, event_id, data)
+        conn = await self._ensure_connected()
+        if conn is not None and not self._use_local_fallback:
+            try:
+                await self._backend.save_run_context(run_id, event_id, data)
+                return
+            except Exception as exc:
+                if not self._is_redis_conn_error(exc):
+                    raise
+                self._activate_local_fallback(exc)
+        self._fallback_contexts[run_id] = {
+            "run_id": run_id,
+            "event_id": event_id,
+            "created_at_ms": int(time.time() * 1000),
+            "data": dict(data),
+        }
+        ids = self._fallback_event_index.setdefault(event_id, [])
+        if run_id not in ids:
+            ids.append(run_id)
 
     async def get_run_context(self, run_id: str) -> dict[str, Any] | None:
         """获取运行上下文."""
-        await self._ensure_connected()
-        return await self._backend.get_run_context(run_id)
+        conn = await self._ensure_connected()
+        if conn is not None and not self._use_local_fallback:
+            try:
+                return await self._backend.get_run_context(run_id)
+            except Exception as exc:
+                if not self._is_redis_conn_error(exc):
+                    raise
+                self._activate_local_fallback(exc)
+        ctx = self._fallback_contexts.get(run_id)
+        return dict(ctx) if isinstance(ctx, dict) else None
 
     async def get_context_by_event(self, event_id: str, latest: bool = True) -> dict[str, Any] | None:
         """通过事件 ID 查找运行上下文."""
-        await self._ensure_connected()
-        return await self._backend.get_context_by_event(event_id, latest)
+        conn = await self._ensure_connected()
+        if conn is not None and not self._use_local_fallback:
+            try:
+                return await self._backend.get_context_by_event(event_id, latest)
+            except Exception as exc:
+                if not self._is_redis_conn_error(exc):
+                    raise
+                self._activate_local_fallback(exc)
+        run_ids = sorted(self._fallback_event_index.get(event_id, []), reverse=latest)
+        for rid in run_ids:
+            ctx = self._fallback_contexts.get(rid)
+            if isinstance(ctx, dict):
+                return dict(ctx)
+        return None
 
     async def update_run_context(self, run_id: str, patch: dict[str, Any]) -> None:
         """增量更新运行上下文."""
-        await self._ensure_connected()
-        await self._backend.update_run_context(run_id, patch)
+        conn = await self._ensure_connected()
+        if conn is not None and not self._use_local_fallback:
+            try:
+                await self._backend.update_run_context(run_id, patch)
+                return
+            except Exception as exc:
+                if not self._is_redis_conn_error(exc):
+                    raise
+                self._activate_local_fallback(exc)
+        existing = self._fallback_contexts.get(run_id)
+        if not existing:
+            raise ValueError(f"Run context not found: {run_id}")
+        existing_data = dict(existing.get("data") or {})
+        existing_data.update(patch)
+        existing["data"] = existing_data
 
     # ==================== 运行总结 ====================
 
     async def upsert_run_summary(self, *, run_id: str, summary: dict[str, Any]) -> None:
         """保存运行总结."""
-        await self._ensure_connected()
-        await self._backend.upsert_run_summary(run_id=run_id, summary=summary)
+        conn = await self._ensure_connected()
+        if conn is not None and not self._use_local_fallback:
+            try:
+                await self._backend.upsert_run_summary(run_id=run_id, summary=summary)
+                return
+            except Exception as exc:
+                if not self._is_redis_conn_error(exc):
+                    raise
+                self._activate_local_fallback(exc)
+        self._fallback_summaries[run_id] = dict(summary)
 
     async def get_run_summary(self, run_id: str) -> dict[str, Any] | None:
         """获取运行总结."""
-        await self._ensure_connected()
-        return await self._backend.get_run_summary(run_id)
+        conn = await self._ensure_connected()
+        if conn is not None and not self._use_local_fallback:
+            try:
+                return await self._backend.get_run_summary(run_id)
+            except Exception as exc:
+                if not self._is_redis_conn_error(exc):
+                    raise
+                self._activate_local_fallback(exc)
+        summary = self._fallback_summaries.get(run_id)
+        return dict(summary) if isinstance(summary, dict) else None
 
     # ==================== 长期语义经验 ====================
 

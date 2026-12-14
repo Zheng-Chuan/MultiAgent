@@ -304,8 +304,12 @@ class BaseProactiveAgent:
         
         self._last_task_result: Optional[ProactiveAgentResult] = None
 
-        # 三层 prompt 构建器 (可选增强, 默认 None)
+        # 三层 prompt 构建器 (可选增强; 可通过 PROMPT_LAYERING_ENABLED=true 自动启用)
         self._prompt_builder: TieredPromptBuilder | None = None
+        if os.getenv("PROMPT_LAYERING_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
+            from riskagent_backend.prompts.tiered_prompt_builder import TieredPromptBuilder
+            self._prompt_builder = TieredPromptBuilder(stable_version="phase8.v1")
+            self._base_agent.set_system_prefix_builder(self._get_tiered_system_prefix)
 
         if self._enable_monitor:
             self._init_desires()
@@ -876,6 +880,7 @@ class BaseProactiveAgent:
         scratch: dict[str, Any] = {
             "run_id": run_id,
             "llm_interactions": [],
+            "receipts": [],
             "max_tokens": effective_max_tokens,
         }
         scratch_token = _CURRENT_RUN_SCRATCH.set(scratch)
@@ -955,6 +960,7 @@ class BaseProactiveAgent:
             result = ProactiveAgentResult(
                 ok=True,
                 output=final_output,
+                meta={"receipts": list(scratch["receipts"])} if scratch.get("receipts") else None,
                 react_steps=react_steps,
                 bdi_state=self.get_bdi_state(),
                 llm_interactions=list(scratch["llm_interactions"]),
@@ -1017,7 +1023,7 @@ class BaseProactiveAgent:
             client = LlmClient()
             messages = await self._maybe_compress_messages(
                 [
-                    {"role": "system", "content": self._system_prompt},
+                    {"role": "system", "content": self._get_tiered_system_prefix()},
                     {"role": "user", "content": prompt},
                 ],
                 task_context=task,
@@ -1094,7 +1100,7 @@ class BaseProactiveAgent:
             client = LlmClient()
             messages = await self._maybe_compress_messages(
                 [
-                    {"role": "system", "content": self._system_prompt},
+                    {"role": "system", "content": self._get_tiered_system_prefix()},
                     {"role": "user", "content": prompt},
                 ],
                 task_context=task,
@@ -1266,8 +1272,55 @@ class BaseProactiveAgent:
             return {"status": "unknown_action", "action": action}
     
     async def _execute_tool_call(self, action: dict[str, Any]) -> dict[str, Any]:
-        """执行工具调用(子类可重写)."""
-        return {"status": "tool_call_not_implemented", "action": action}
+        """Execute a governed MCP tool call during ReAct execution."""
+        from riskagent_backend.orchestration.tool_executor import (
+            execute_agent_command,
+            new_agent_command,
+        )
+        from riskagent_backend.orchestration.tool_registry import get_tool_meta
+        from riskagent_backend.utils.ids import new_command_id, new_run_id
+
+        tool_name = str(action.get("tool_name") or action.get("action") or "").strip()
+        if not tool_name:
+            return {"status": "failed", "error": "missing_tool_name"}
+        meta = get_tool_meta(tool_name)
+        if meta is None:
+            return {"status": "failed", "tool_name": tool_name, "error": f"unknown_tool:{tool_name}"}
+
+        raw_params = action.get("params")
+        if isinstance(raw_params, dict):
+            params = dict(raw_params)
+        else:
+            params = {
+                k: v for k, v in action.items() if k not in {"tool_name", "action", "params"}
+            }
+
+        scratch = _CURRENT_RUN_SCRATCH.get()
+        run_id = (
+            str(scratch.get("run_id"))
+            if isinstance(scratch, dict) and scratch.get("run_id")
+            else new_run_id("react_tool")
+        )
+        command = new_agent_command(
+            run_id=run_id,
+            command_id=new_command_id(),
+            target_agent=meta.owner or self._name,
+            action=tool_name,
+            params=params,
+            timeout_ms=meta.default_timeout_ms,
+            expected_output_schema="tool_result.v1",
+        )
+        receipt = execute_agent_command(command)
+        if isinstance(scratch, dict) and isinstance(scratch.get("receipts"), list):
+            scratch["receipts"].append(receipt)
+        return {
+            "status": "completed" if receipt.get("ok") else str(receipt.get("status") or "failed"),
+            "tool_name": tool_name,
+            "command_id": receipt.get("command_id"),
+            "outputs": receipt.get("outputs"),
+            "error": receipt.get("error"),
+            "receipt": receipt,
+        }
     
     async def _should_terminate(self, task: dict[str, Any], history: list[ReActStep]) -> bool:
         """检查是否应该终止."""
@@ -1356,7 +1409,42 @@ class BaseProactiveAgent:
             builder: TieredPromptBuilder 实例
         """
         self._prompt_builder = builder
+        self._base_agent.set_system_prefix_builder(self._get_tiered_system_prefix)
         logger.info("[%s] TieredPromptBuilder enabled", self._name)
+
+    def _get_tiered_system_prefix(self) -> str:
+        """Return merged stable + context system prompt when TieredPromptBuilder is active."""
+        if self._prompt_builder is None:
+            return self._system_prompt
+        from riskagent_backend.orchestration.tool_registry import _TOOL_REGISTRY
+
+        tools_index = [
+            {
+                "name": action,
+                "capability": meta.capability,
+                "description": meta.description,
+            }
+            for action, meta in sorted(_TOOL_REGISTRY.items())
+        ]
+        rules = [
+            UNTRUSTED_DATA_SYSTEM_INSTRUCTION,
+            "Every numeric or position claim must come from tool receipts or retrieved context.",
+            "Preserve full schema fields and command receipt provenance.",
+        ]
+        stable = self._prompt_builder.build_stable_tier(
+            agent_role=self._system_prompt,
+            tools_index=tools_index,
+            behavior_rules=rules,
+        )
+        context = self._prompt_builder.build_context_tier(
+            skills=[],
+            project_rules=[
+                "Distinguish read-only inspection from side-effect write actions.",
+                "Always output valid JSON strictly adhering to requested keys.",
+            ],
+            memory_summary=None,
+        )
+        return f"{stable.content}\n\n{context.content}"
 
     def build_tiered_messages(
         self,

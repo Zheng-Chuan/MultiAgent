@@ -356,3 +356,86 @@ async def test_dual_model_routing_and_empty_content_fallback(
     assert captured_payloads[2]["model"] == "deepseek-v4-pro"
     assert captured_payloads[3]["model"] == "deepseek-v4.1-flash"
     assert captured_payloads[3]["enable_thinking"] is False
+
+
+def test_node_executor_remaps_drifted_delegate_names() -> None:
+    from riskagent_backend.orchestration.node_executors import NodeExecutor
+
+    async def _dummy(**kwargs):
+        return None
+
+    executor = NodeExecutor(
+        delegate_handlers={
+            "system_engineer": _dummy,
+            "risk_analyst": _dummy,
+        }
+    )
+    assert executor._resolve_delegate_handler_key("Portfolio Data Agent") == "risk_analyst"
+    assert executor._resolve_delegate_handler_key("Calculation Agent") == "risk_analyst"
+    assert executor._resolve_delegate_handler_key("safety_policy_enforcer") == "risk_analyst"
+    assert executor._resolve_delegate_handler_key("infra_health_monitor") == "system_engineer"
+    assert executor._resolve_delegate_handler_key("totally_unknown_role") == "totally_unknown_role"
+
+    strict_executor = NodeExecutor(delegate_handlers={"custom_worker": _dummy})
+    assert strict_executor._resolve_delegate_handler_key("Portfolio Data Agent") == "Portfolio Data Agent"
+
+
+def test_task_graph_fallback_final_output_preserves_receipt_outputs() -> None:
+    from riskagent_backend.orchestration.task_graph_executor import TaskGraphExecutor
+
+    executor = TaskGraphExecutor(delegate_handlers={})
+    out = executor._build_fallback_final_output(
+        task={"payload": {"content": "check trader delta"}},
+        delegate_results={},
+        receipts=[
+            {
+                "command_id": "cmd-123",
+                "tool_name": "query_positions_by_trader",
+                "outputs": {"trader_id": "TRADER-001", "net_delta": 125000.5},
+            }
+        ],
+    )
+    assert "TRADER-001" in out["summary"]
+    assert "125000.5" in out["summary"]
+    assert out["receipt_command_ids"] == ["cmd-123"]
+
+
+@pytest.mark.asyncio
+async def test_memory_store_activates_local_fallback_when_redis_unreachable() -> None:
+    from riskagent_backend.memory.memory_store import MemoryConfig, MemoryStore
+
+    store = MemoryStore(MemoryConfig(redis_url="redis://127.0.0.1:63999/0", enable_semantic_memory=False))
+    saved = await store.append(
+        {
+            "agent_id": "critic",
+            "scope": "shared",
+            "kind": "semantic_case",
+            "memory_type": "semantic",
+            "session_id": "sess-fallback",
+            "run_id": "run-fallback",
+            "content": {"text": "lesson latency fallback test"},
+        }
+    )
+    assert store._use_local_fallback is True
+    assert saved["entry_id"]
+    hits = await store.list_recent(agent_id="critic", scope="shared", session_id="sess-fallback", limit=5)
+    assert len(hits) == 1
+    assert hits[0]["content"]["text"] == "lesson latency fallback test"
+
+
+@pytest.mark.asyncio
+async def test_analyst_react_execute_tool_call_and_prompt_layering_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from riskagent_backend.proactive_agents.roles import ProactiveRiskAnalystAgent
+
+    monkeypatch.setenv("PROMPT_LAYERING_ENABLED", "true")
+    agent = ProactiveRiskAnalystAgent()
+    assert agent._prompt_builder is not None
+    tiered_prefix = agent._get_tiered_system_prefix()
+    assert "[Agent Role]" in tiered_prefix
+    assert "[Tools Index]" in tiered_prefix
+    assert "query_all_positions" in tiered_prefix
+
+    obs = await agent._execute_tool_call({"tool_name": "query_all_positions", "params": {}})
+    assert obs["tool_name"] == "query_all_positions"
+    assert isinstance(obs["receipt"], dict)
+    assert obs["receipt"]["tool_name"] == "query_all_positions"

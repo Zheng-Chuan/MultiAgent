@@ -73,6 +73,24 @@ class NodeExecutor:
         normalized_target = target_agent.strip()
         return _DELEGATE_TARGET_ALIASES.get(normalized_target, normalized_target)
 
+    def _resolve_delegate_handler_key(self, raw_target_agent: str) -> str:
+        """Resolve drifted LLM delegate names (e.g. 'Portfolio Data Agent', 'safety_policy_enforcer') to registered workers."""
+        target = self.resolve_delegate_target(raw_target_agent)
+        if target in self._delegate_handlers:
+            return target
+        key = target.lower().replace("-", "_").replace(" ", "_")
+        if key in self._delegate_handlers:
+            return key
+        engineer_keywords = ("ops", "infra", "engineer", "health", "metric", "mysql", "kafka", "redis", "chroma", "system")
+        analyst_keywords = ("risk", "analyst", "data", "portfolio", "calc", "exposure", "delta", "alert", "safety", "policy", "compliance", "monitor")
+        if any(tok in key for tok in engineer_keywords) and "system_engineer" in self._delegate_handlers:
+            logger.info("Remapping drifted delegate target '%s' -> 'system_engineer'", raw_target_agent)
+            return "system_engineer"
+        if any(tok in key for tok in analyst_keywords) and "risk_analyst" in self._delegate_handlers:
+            logger.info("Remapping drifted delegate target '%s' -> 'risk_analyst'", raw_target_agent)
+            return "risk_analyst"
+        return target
+
     async def execute_with_retry(
         self,
         *,
@@ -334,7 +352,7 @@ class NodeExecutor:
     ) -> dict[str, Any]:
         step_id = str(node.get("step_id") or "")
         raw_target_agent = str(node.get("target_agent") or "").strip()
-        target_agent = self.resolve_delegate_target(raw_target_agent)
+        target_agent = self._resolve_delegate_handler_key(raw_target_agent)
         if target_agent not in self._delegate_handlers:
             logger.warning("Delegate node %s targets unknown agent '%s' (raw: '%s'), degrading to finalize. Available agents: %s", step_id, target_agent, raw_target_agent, list(self._delegate_handlers.keys()))
             return {"status": "completed", "output": {"summary": f"Delegate to '{target_agent}' degraded: agent not found", "degraded": True, "original_target": raw_target_agent or target_agent}}
@@ -371,7 +389,7 @@ class NodeExecutor:
     ) -> dict[str, Any]:
         target_agent = str(node.get("target_agent") or "").strip()
         if target_agent:
-            handler = self._delegate_handlers.get(self.resolve_delegate_target(target_agent))
+            handler = self._delegate_handlers.get(self._resolve_delegate_handler_key(target_agent))
             if handler is not None:
                 return await self._execute_delegate_like_node(
                     task=task,
@@ -415,13 +433,22 @@ class NodeExecutor:
                 continue
             summary = payload.get("summary")
             report = payload.get("report")
+            tool_result = payload.get("tool_result") if "tool_result" in payload else payload.get("result")
             ids = payload.get("receipt_command_ids")
             if isinstance(ids, list):
                 for receipt_id in ids:
                     if isinstance(receipt_id, str) and receipt_id and receipt_id not in receipt_command_ids:
                         receipt_command_ids.append(receipt_id)
             if isinstance(summary, str) and summary.strip():
-                sections.append(summary.strip())
+                section_text = summary.strip()
+                if tool_result is not None and " -> " not in section_text:
+                    try:
+                        compact = json.dumps(tool_result, ensure_ascii=False)
+                    except Exception:
+                        compact = str(tool_result)
+                    if compact:
+                        section_text = f"{section_text} -> {compact[:500]}"
+                sections.append(section_text)
                 sources.append(output_ref)
             elif isinstance(report, str) and report.strip():
                 sections.append(report.strip())

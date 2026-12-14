@@ -234,6 +234,28 @@ def extract_quality_metrics(payload: dict[str, Any]) -> dict[str, float]:
     return metrics
 
 
+def extract_real_api_usage(payload: dict[str, Any]) -> dict[str, Any]:
+    """Extract real API token & cache telemetry recorded during an evaluation run."""
+    real_usage = payload.get("real_api_usage") if isinstance(payload.get("real_api_usage"), dict) else {}
+    prompt_tokens = int(real_usage.get("prompt_tokens", 0) or 0)
+    completion_tokens = int(real_usage.get("completion_tokens", 0) or 0)
+    total_tokens = int(real_usage.get("total_tokens", 0) or (prompt_tokens + completion_tokens))
+    cached_tokens = int(real_usage.get("prefix_cache_savings", real_usage.get("cached_tokens", 0)) or 0)
+    calls = int(real_usage.get("calls", 0) or 0)
+    cached_calls = int(real_usage.get("cached_calls", 0) or 0)
+    return {
+        "scope": "real_api_usage",
+        "calls": calls,
+        "cached_calls": cached_calls,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "cached_tokens": cached_tokens,
+        "cache_hit_rate": round(cached_tokens / prompt_tokens, 4) if prompt_tokens > 0 else float(real_usage.get("cache_hit_rate", 0.0) or 0.0),
+        "cost_estimate": float(real_usage.get("cost_estimate", 0.0) or 0.0),
+    }
+
+
 def build_acceptance_summary(
     *,
     off_quality: dict[str, float],
@@ -334,7 +356,7 @@ def write_markdown_report(output_path: Path, summary: dict[str, Any]) -> None:
     lines.extend(
         [
             "",
-            "## Cost Checks",
+            "## Cost Checks (Prompt Construction Estimate)",
         ]
     )
     token_check = comparison["cost_checks"]["token_total"]
@@ -350,6 +372,19 @@ def write_markdown_report(output_path: Path, summary: dict[str, Any]) -> None:
         f"- prefix_cache_savings: {prefix_check['baseline']} -> {prefix_check['current']}"
     )
 
+    real_comp = comparison.get("real_api_usage")
+    if isinstance(real_comp, dict):
+        lines.extend(
+            [
+                "",
+                "## Real API Token Telemetry",
+                f"- calls: {real_comp.get('off_calls', 0)} -> {real_comp.get('on_calls', 0)}",
+                f"- prompt_tokens: {real_comp.get('off_prompt_tokens', 0)} -> {real_comp.get('on_prompt_tokens', 0)}",
+                f"- cached_tokens: {real_comp.get('off_cached_tokens', 0)} -> {real_comp.get('on_cached_tokens', 0)}",
+                f"- total_tokens: {real_comp.get('off_total_tokens', 0)} -> {real_comp.get('on_total_tokens', 0)} ({real_comp.get('total_reduction_pct', 0.0):+.2f}%)",
+            ]
+        )
+
     lines.extend(
         [
             "",
@@ -359,8 +394,8 @@ def write_markdown_report(output_path: Path, summary: dict[str, Any]) -> None:
             "",
             "## Notes",
             "",
-            "- Quality metrics come from the existing evaluator on the fixed case set.",
-            "- Cost metrics are deterministic prompt-construction estimates based on TieredPromptBuilder and PromptCacheManager.",
+            "- Quality metrics come from the existing evaluator on the fixed case set with real `PROMPT_LAYERING_ENABLED` toggling.",
+            "- Cost checks report deterministic prompt-construction estimates, and Real API Token Telemetry reports observed provider usage when present.",
         ]
     )
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -371,6 +406,7 @@ def _run_eval(
     output_path: Path,
     benchmarks_dir: Path,
     dataset_version: str,
+    prompt_layering: bool,
 ) -> None:
     command = [
         sys.executable,
@@ -393,6 +429,7 @@ def _run_eval(
     src_path = str(REPO_ROOT / "src")
     existing_pythonpath = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = src_path if not existing_pythonpath else f"{src_path}:{existing_pythonpath}"
+    env["PROMPT_LAYERING_ENABLED"] = "true" if prompt_layering else "false"
     subprocess.run(command, cwd=REPO_ROOT, env=env, check=True)
 
 
@@ -443,11 +480,13 @@ def main() -> int:
             output_path=off_result_path,
             benchmarks_dir=benchmarks_dir,
             dataset_version="prompt_layering_off.v1",
+            prompt_layering=False,
         )
         _run_eval(
             output_path=on_result_path,
             benchmarks_dir=benchmarks_dir,
             dataset_version="prompt_layering_on.v1",
+            prompt_layering=True,
         )
     elif not off_result_path.exists() or not on_result_path.exists():
         raise SystemExit("--skip-eval requires both --off-result and --on-result to exist")
@@ -456,6 +495,8 @@ def main() -> int:
     on_payload = _load_json(on_result_path)
     off_quality = extract_quality_metrics(off_payload)
     on_quality = extract_quality_metrics(on_payload)
+    off_real_usage = extract_real_api_usage(off_payload)
+    on_real_usage = extract_real_api_usage(on_payload)
 
     off_cost = simulate_prompt_cost(cases, prompt_layering=False)
     on_cost = simulate_prompt_cost(cases, prompt_layering=True)
@@ -481,19 +522,38 @@ def main() -> int:
                 "result_path": str(off_result_path.relative_to(REPO_ROOT)),
                 "quality_metrics": off_quality,
                 "cost_metrics": off_cost,
+                "real_api_usage": off_real_usage,
             },
             "prompt_layering_on": {
                 "result_path": str(on_result_path.relative_to(REPO_ROOT)),
                 "quality_metrics": on_quality,
                 "cost_metrics": on_cost,
+                "real_api_usage": on_real_usage,
             },
         },
-        "comparison": build_acceptance_summary(
-            off_quality=off_quality,
-            on_quality=on_quality,
-            off_cost=off_cost,
-            on_cost=on_cost,
-        ),
+        "comparison": {
+            **build_acceptance_summary(
+                off_quality=off_quality,
+                on_quality=on_quality,
+                off_cost=off_cost,
+                on_cost=on_cost,
+            ),
+            "real_api_usage": {
+                "off_calls": off_real_usage["calls"],
+                "on_calls": on_real_usage["calls"],
+                "off_prompt_tokens": off_real_usage["prompt_tokens"],
+                "on_prompt_tokens": on_real_usage["prompt_tokens"],
+                "off_cached_tokens": off_real_usage["cached_tokens"],
+                "on_cached_tokens": on_real_usage["cached_tokens"],
+                "off_total_tokens": off_real_usage["total_tokens"],
+                "on_total_tokens": on_real_usage["total_tokens"],
+                "total_reduction_pct": (
+                    round(((off_real_usage["total_tokens"] - on_real_usage["total_tokens"]) / off_real_usage["total_tokens"]) * 100.0, 2)
+                    if off_real_usage["total_tokens"] > 0
+                    else 0.0
+                ),
+            },
+        },
     }
 
     summary_path = output_dir / f"{stamp}_summary.json"

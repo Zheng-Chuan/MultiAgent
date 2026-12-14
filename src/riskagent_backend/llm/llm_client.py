@@ -109,6 +109,7 @@ def _normalize_response_payload(data: dict[str, Any]) -> dict[str, Any]:
 _FAST_STAGES = frozenset({
     "intent",
     "routing",
+    "planning",
     "critic",
     "moderator",
     "moderate",
@@ -116,6 +117,10 @@ _FAST_STAGES = frozenset({
     "skill_summary",
     "memory_summary",
     "perception",
+    "thought",
+    "reasoning",
+    "evidence",
+    "action",
 })
 
 _FAST_AGENTS = frozenset({

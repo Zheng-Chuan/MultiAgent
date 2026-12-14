@@ -76,6 +76,11 @@ class BaseAgent:
         self._model = model
         self._prompt_version = prompt_version
         self._policy_version = policy_version
+        self._system_prefix_builder = None
+
+    def set_system_prefix_builder(self, builder) -> None:
+        """Register an optional callable returning the tiered system prompt prefix."""
+        self._system_prefix_builder = builder
 
     async def ask_json(
         self,
@@ -247,8 +252,13 @@ class BaseAgent:
                 response_format = {"type": "json_object"} if use_json_mode else None
                 
                 # 构建请求消息
+                system_content = self._system_prompt
+                if self._system_prefix_builder is not None:
+                    built = self._system_prefix_builder()
+                    if isinstance(built, str) and built.strip():
+                        system_content = built
                 messages = [
-                    {"role": "system", "content": self._system_prompt},
+                    {"role": "system", "content": system_content},
                 ]
                 
                 # 如果是重试,添加修复提示

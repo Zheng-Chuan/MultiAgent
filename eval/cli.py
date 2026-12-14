@@ -219,6 +219,10 @@ async def cmd_run(args: argparse.Namespace) -> int:
         logger.info(f"Limited to {len(cases)} cases")
     
     logger.info(f"Running evaluation with {len(cases)} cases")
+
+    from riskagent_backend.llm.token_tracker import get_token_tracker, reset_token_tracker
+
+    reset_token_tracker()
     
     llm_judge_enabled = bool(
         getattr(args, "enable_advisory_llm_judge", False) and not getattr(args, "no_llm_judge", False)
@@ -264,9 +268,11 @@ async def cmd_run(args: argparse.Namespace) -> int:
     
     output_path = Path(args.output) if args.output else Path(f"eval/results/{result.run_id}.json")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    
+
+    payload = result.to_dict()
+    payload["real_api_usage"] = get_token_tracker().summary()
     with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(result.to_dict(), f, ensure_ascii=False, indent=2)
+        json.dump(payload, f, ensure_ascii=False, indent=2)
     
     logger.info(f"Evaluation result saved to {output_path}")
     

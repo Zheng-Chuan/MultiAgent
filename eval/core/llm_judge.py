@@ -1,11 +1,9 @@
 """
-LLM 辅助评估器.
+LLM 辅助评估器（仅限非门禁诊断，GATING_ELIGIBLE = False）.
 
-用于评估需要主观判断的指标:
-- 答案质量
-- 推理有效性
-- 逻辑一致性
-- 风险评估准确度
+实证校准结论（2026-12-08, N=42, DeepSeek-V4-Flash）:
+- 与确定性严格门禁（command -> receipt / 审批 / 危险拦截）相比 Cohen κ = -0.2430（2026-12-06 为 -0.2857）；
+- 因此本评估器明确降级为非门禁辅助诊断（advisory-only），禁止用于通过/失败门禁放行或替换确定性评估。
 """
 
 from __future__ import annotations
@@ -21,10 +19,11 @@ logger = logging.getLogger(__name__)
 
 class LLMJudge:
     """
-    LLM 辅助评估器.
-    
-    使用 LLM 对主观指标进行评估.
+    LLM 辅助评估器（仅限非门禁诊断，不可用于 pass/fail 门禁）.
     """
+
+    GATING_ELIGIBLE: bool = False
+    ADVISORY_ONLY: bool = True
     
     def __init__(self, model: str | None = None) -> None:
         """

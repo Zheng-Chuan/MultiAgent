@@ -716,6 +716,8 @@ def run_ablation_passk_and_judge(cases: list[TestCase]) -> dict[str, Any]:
             "per_case": raw["passk_rows"],
         },
         "llm_judge_calibration": {
+            "gating_eligible": False,
+            "policy": "advisory_only_not_for_gating",
             "overall_42_outputs_vs_deterministic_strict_pass": kappa_42,
             "multi_role_21_outputs_vs_deterministic_strict_pass": kappa_21_multi,
             "items": j_items,

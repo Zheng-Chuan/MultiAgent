@@ -224,14 +224,14 @@ class Evaluator:
         self,
         *,
         model: str | None = None,
-        llm_judge_enabled: bool = True,
+        llm_judge_enabled: bool = False,
     ) -> None:
         """
         初始化评估器.
         
         Args:
             model: 使用的模型名称
-            llm_judge_enabled: 是否启用 LLM 辅助评估
+            llm_judge_enabled: 是否启用非门禁 LLM 辅助诊断（默认 False；仅确定性门禁负责 pass/fail）
         """
         self._model = model
         self._llm_judge_enabled = llm_judge_enabled

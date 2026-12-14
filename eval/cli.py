@@ -220,9 +220,12 @@ async def cmd_run(args: argparse.Namespace) -> int:
     
     logger.info(f"Running evaluation with {len(cases)} cases")
     
+    llm_judge_enabled = bool(
+        getattr(args, "enable_advisory_llm_judge", False) and not getattr(args, "no_llm_judge", False)
+    )
     evaluator = Evaluator(
         model=args.model,
-        llm_judge_enabled=not args.no_llm_judge,
+        llm_judge_enabled=llm_judge_enabled,
     )
 
     memory_enabled = args.baseline_mode != "memory_off" and not args.disable_memory
@@ -230,7 +233,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
     config = {
         "model": args.model,
         "category": args.category,
-        "llm_judge_enabled": not args.no_llm_judge,
+        "llm_judge_enabled": llm_judge_enabled,
         "baseline_mode": args.baseline_mode,
         "memory_enabled": memory_enabled,
         "private_memory_enabled": private_memory_enabled,
@@ -578,7 +581,16 @@ def main() -> int:
     run_parser.add_argument("--limit", type=int, default=0, help="Limit number of cases (default: 0 = no limit)")
     run_parser.add_argument("--output", "-o", help="Output file path")
     run_parser.add_argument("--model", help="Model to use")
-    run_parser.add_argument("--no-llm-judge", action="store_true", help="Disable LLM judge")
+    run_parser.add_argument(
+        "--enable-advisory-llm-judge",
+        action="store_true",
+        help="Opt in to non-gating advisory LLMJudge diagnostics (disabled by default per RED-03)",
+    )
+    run_parser.add_argument(
+        "--no-llm-judge",
+        action="store_true",
+        help="Explicitly disable LLM judge (default behavior; kept for CLI compatibility)",
+    )
     run_parser.add_argument("--benchmarks-dir", default="eval/benchmarks", help="Benchmarks directory")
     run_parser.add_argument("--baseline-mode", choices=["primary", "single_agent", "memory_off", "private_disabled"], default="primary", help="Baseline mode")
     run_parser.add_argument("--disable-memory", action="store_true", help="Disable memory regardless of baseline mode")

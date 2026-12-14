@@ -249,3 +249,24 @@ def test_main_entrypoint_wires_cron_even_when_monitors_disabled(
 
     root_main.main()
     assert started_threads == ["proactive-monitor"]
+
+
+# ---------------------------------------------------------------------------
+# RED-03: Uncalibrated LLMJudge formally demoted to advisory-only (non-gating)
+# ---------------------------------------------------------------------------
+
+
+def test_llm_judge_is_advisory_only_and_evaluator_defaults_disabled() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+
+    from eval.core.evaluator import Evaluator
+    from eval.core.llm_judge import LLMJudge
+
+    assert LLMJudge.GATING_ELIGIBLE is False
+    assert LLMJudge.ADVISORY_ONLY is True
+
+    ev = Evaluator()
+    assert ev._llm_judge_enabled is False
+    assert ev._llm_judge is None

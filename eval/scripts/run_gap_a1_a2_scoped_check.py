@@ -137,7 +137,7 @@ def _render_md(report: dict[str, Any]) -> str:
 
 def main() -> int:
     _load_dotenv(REPO_ROOT / ".env")
-    os.environ["LLM_MODEL"] = "deepseek-v4-pro"
+    os.environ["LLM_MODEL"] = "deepseek-v4.1-flash-1214"
     os.environ["LLM_FAST_MODEL"] = "deepseek-v4.1-flash-1214"
     os.environ["LLM_CACHE_ENABLED"] = "false"
     os.environ["DISABLE_PROACTIVE_MONITORS"] = "1"

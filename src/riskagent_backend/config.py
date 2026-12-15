@@ -113,9 +113,9 @@ def get_llm_base_url() -> str:
 
 
 def get_llm_model() -> str:
-    """获取 LLM 模型 ID;优先读 LLM_MODEL,默认 deepseek-v4-pro (阿里云百炼 DashScope)."""
+    """获取 LLM 模型 ID;优先读 LLM_MODEL,默认 deepseek-v4.1-flash-1214 (阿里云百炼 DashScope)."""
     value = (get_settings().llm_model or "").strip()
-    return value or "deepseek-v4-pro"
+    return value or "deepseek-v4.1-flash-1214"
 
 
 def get_llm_fast_model() -> str:

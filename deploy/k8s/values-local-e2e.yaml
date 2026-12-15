@@ -58,7 +58,7 @@ grafana:
 
 llm:
   baseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
-  model: deepseek-v4-pro
+  model: deepseek-v4.1-flash-1214
   httpReferer: http://127.0.0.1:4174
   appTitle: RiskAgent Local E2E
   embeddingModel: text-embedding-v4

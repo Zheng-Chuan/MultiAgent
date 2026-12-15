@@ -62,6 +62,7 @@ async def test_chat_payload_enables_deep_thinking(monkeypatch: pytest.MonkeyPatc
     from riskagent_backend.llm.llm_client import LlmClient
 
     monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_MODEL", "deepseek-v4-pro")
 
     captured: dict[str, Any] = {}
 
@@ -85,6 +86,39 @@ async def test_chat_payload_enables_deep_thinking(monkeypatch: pytest.MonkeyPatc
 
     assert captured["json"]["thinking"] == {"type": "enabled"}
     assert "enable_thinking" not in captured["json"]
+
+
+@pytest.mark.asyncio
+async def test_chat_payload_default_flash_disables_thinking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """默认 deepseek-v4.1-flash-1214 请求体显式关闭深度思考 (`enable_thinking=False`)."""
+    from riskagent_backend.llm.llm_client import LlmClient
+
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+
+    captured: dict[str, Any] = {}
+
+    mock_response = MagicMock()
+    mock_response.status = 200
+    mock_response.json = AsyncMock(return_value={
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+    })
+    mock_response.__aenter__ = AsyncMock(return_value=mock_response)
+    mock_response.__aexit__ = AsyncMock(return_value=None)
+
+    def capture_post(url, **kwargs):
+        captured["json"] = kwargs.get("json", {})
+        return mock_response
+
+    mock_session = MagicMock()
+    mock_session.post = capture_post
+
+    client = LlmClient(http_client=mock_session, base_url="https://api.example.com/v1")
+    await client.chat_completions(messages=[{"role": "user", "content": "hi"}], use_cache=False)
+
+    assert captured["json"]["model"] == "deepseek-v4.1-flash-1214"
+    assert captured["json"]["enable_thinking"] is False
+    assert "thinking" not in captured["json"]
 
 
 @pytest.mark.asyncio

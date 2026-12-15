@@ -65,7 +65,7 @@ ingress:
 llm:
   baseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
   model: deepseek-v4-pro
-  fastModel: deepseek-v4.1-flash
+  fastModel: deepseek-v4.1-flash-1214
   embeddingModel: text-embedding-v4
   embeddingBaseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
 

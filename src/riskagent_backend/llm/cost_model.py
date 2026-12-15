@@ -42,6 +42,10 @@ PRICING_TABLE: dict[str, dict[str, float]] = {
         "completion": 0.00020,   # $0.20 per 1M tokens
     },
     # DeepSeek 官方 API 模型名 (无供应商前缀), 定价与 OpenRouter 同名模型一致
+    "deepseek-v4.1-flash-1214": {
+        "prompt": 0.00010,       # $0.10 per 1M tokens
+        "completion": 0.00020,   # $0.20 per 1M tokens
+    },
     "deepseek-v4.1-flash": {
         "prompt": 0.00010,       # $0.10 per 1M tokens
         "completion": 0.00020,   # $0.20 per 1M tokens

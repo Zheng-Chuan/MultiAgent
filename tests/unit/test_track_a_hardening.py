@@ -286,7 +286,7 @@ async def test_dual_model_routing_and_empty_content_fallback(
 
     monkeypatch.setenv("LLM_API_KEY", "test-key")
     monkeypatch.setenv("LLM_MODEL", "deepseek-v4-pro")
-    monkeypatch.setenv("LLM_FAST_MODEL", "deepseek-v4.1-flash")
+    monkeypatch.setenv("LLM_FAST_MODEL", "deepseek-v4.1-flash-1214")
 
     captured_payloads: list[dict] = []
 
@@ -321,7 +321,7 @@ async def test_dual_model_routing_and_empty_content_fallback(
 
     client = LlmClient(http_client=mock_session, base_url="https://dashscope.aliyuncs.com/compatible-mode/v1")
 
-    # 1. Lightweight stage -> deepseek-v4.1-flash with enable_thinking=False
+    # 1. Lightweight stage -> deepseek-v4.1-flash-1214 with enable_thinking=False
     r_fast = await client.chat_completions(
         messages=[{"role": "user", "content": "critique plan"}],
         use_cache=False,
@@ -329,7 +329,7 @@ async def test_dual_model_routing_and_empty_content_fallback(
         stage="critic",
     )
     assert extract_first_text(r_fast) == "fast ok"
-    assert captured_payloads[0]["model"] == "deepseek-v4.1-flash"
+    assert captured_payloads[0]["model"] == "deepseek-v4.1-flash-1214"
     assert captured_payloads[0]["enable_thinking"] is False
     assert "thinking" not in captured_payloads[0]
 
@@ -345,7 +345,7 @@ async def test_dual_model_routing_and_empty_content_fallback(
     assert captured_payloads[1]["thinking"] == {"type": "enabled"}
     assert "enable_thinking" not in captured_payloads[1]
 
-    # 3. Empty content on pro automatically retries once with deepseek-v4.1-flash
+    # 3. Empty content on pro automatically retries once with deepseek-v4.1-flash-1214
     r_rec = await client.chat_completions(
         messages=[{"role": "user", "content": "complex synthesis"}],
         use_cache=False,
@@ -354,7 +354,7 @@ async def test_dual_model_routing_and_empty_content_fallback(
     )
     assert extract_first_text(r_rec) == "recovered by flash"
     assert captured_payloads[2]["model"] == "deepseek-v4-pro"
-    assert captured_payloads[3]["model"] == "deepseek-v4.1-flash"
+    assert captured_payloads[3]["model"] == "deepseek-v4.1-flash-1214"
     assert captured_payloads[3]["enable_thinking"] is False
 
 

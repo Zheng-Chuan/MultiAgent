@@ -81,8 +81,8 @@ class NodeExecutor:
         key = target.lower().replace("-", "_").replace(" ", "_")
         if key in self._delegate_handlers:
             return key
-        engineer_keywords = ("ops", "infra", "engineer", "health", "metric", "mysql", "kafka", "redis", "chroma", "system")
-        analyst_keywords = ("risk", "analyst", "data", "portfolio", "calc", "exposure", "delta", "alert", "safety", "policy", "compliance", "monitor")
+        engineer_keywords = ("ops", "infra", "engineer", "health", "metric", "mysql", "kafka", "redis", "chroma", "system", "diagnostic", "diagnose", "triage")
+        analyst_keywords = ("risk", "analyst", "data", "portfolio", "calc", "exposure", "delta", "alert", "safety", "policy", "compliance", "monitor", "position", "query", "trader", "report")
         if any(tok in key for tok in engineer_keywords) and "system_engineer" in self._delegate_handlers:
             logger.info("Remapping drifted delegate target '%s' -> 'system_engineer'", raw_target_agent)
             return "system_engineer"

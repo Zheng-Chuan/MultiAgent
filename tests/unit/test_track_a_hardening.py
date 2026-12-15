@@ -372,8 +372,10 @@ def test_node_executor_remaps_drifted_delegate_names() -> None:
     )
     assert executor._resolve_delegate_handler_key("Portfolio Data Agent") == "risk_analyst"
     assert executor._resolve_delegate_handler_key("Calculation Agent") == "risk_analyst"
+    assert executor._resolve_delegate_handler_key("position_query_agent") == "risk_analyst"
     assert executor._resolve_delegate_handler_key("safety_policy_enforcer") == "risk_analyst"
     assert executor._resolve_delegate_handler_key("infra_health_monitor") == "system_engineer"
+    assert executor._resolve_delegate_handler_key("diagnostic_agent") == "system_engineer"
     assert executor._resolve_delegate_handler_key("totally_unknown_role") == "totally_unknown_role"
 
     strict_executor = NodeExecutor(delegate_handlers={"custom_worker": _dummy})

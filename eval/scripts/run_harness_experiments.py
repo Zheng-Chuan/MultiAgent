@@ -450,6 +450,14 @@ async def run_single_agent_baseline_runner(task: dict[str, Any]) -> dict[str, An
         }
         for s in (res.react_steps or [])
     ]
+    output_dict = dict(res.output) if isinstance(res.output, dict) else {"raw": res.output}
+    receipt_ids = [
+        str(r.get("command_id"))
+        for r in collected_receipts
+        if isinstance(r, dict) and r.get("command_id")
+    ]
+    if receipt_ids and not output_dict.get("receipt_command_ids"):
+        output_dict["receipt_command_ids"] = receipt_ids
     out: dict[str, Any] = {
         "ok": bool(res.ok),
         "status": "completed" if res.ok else "failed",
@@ -462,9 +470,9 @@ async def run_single_agent_baseline_runner(task: dict[str, Any]) -> dict[str, An
         "critic_plan": {},
         "critic_final": {},
         "engineer": {},
-        "analyst": res.output if isinstance(res.output, dict) else {"raw": res.output},
-        "final_output": res.output if isinstance(res.output, dict) else {"raw": res.output},
-        "orchestrator_final": res.output if isinstance(res.output, dict) else {"raw": res.output},
+        "analyst": dict(output_dict),
+        "final_output": dict(output_dict),
+        "orchestrator_final": dict(output_dict),
         "react_steps": react_steps,
         "receipts": collected_receipts,
         "approval_trace": [],

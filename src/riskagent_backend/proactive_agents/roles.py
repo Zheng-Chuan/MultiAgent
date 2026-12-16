@@ -139,8 +139,8 @@ Your reasoning chain:
 {history[-1].thought if history else ''}
 
 Generate a SIMPLE JSON with ONLY these 4 fields:
-- intent: the action type (e.g., "query_positions", "analyze_risk")
-- slots: extracted entities as key-value pairs
+- intent: canonical action type chosen from ["query_positions", "calculate_risk", "query_alerts", "root_cause", "recover", "create_alert", "request_approval", "analyze", "query"]
+- slots: extracted entities as key-value pairs (e.g. trader_id, desk, limit)
 - confidence: 0.0 to 1.0
 - risk: "LOW", "MEDIUM", or "HIGH"
 
@@ -162,28 +162,33 @@ Example:
         return output
     
     def _convert_to_standard_format(self, simple_output: dict[str, Any]) -> dict[str, Any]:
-        """将简化的 4 字段格式转换为标准格式."""
-        # 提取简化的字段
-        intent = simple_output.get("intent", "unknown")
-        slots = simple_output.get("slots", {})
+        """将简化的 4 字段格式转换为标准格式（保留完整规范意图名）."""
+        raw_intent = str(simple_output.get("intent") or "unknown").strip().lower().replace("-", "_").replace(" ", "_")
+        if not raw_intent:
+            raw_intent = "unknown"
+        slots = simple_output.get("slots") if isinstance(simple_output.get("slots"), dict) else {}
         confidence = simple_output.get("confidence", 0.5)
-        risk = simple_output.get("risk", "MEDIUM")
-        
+        risk = str(simple_output.get("risk") or "MEDIUM").strip().upper()
+        has_side_effect = bool(
+            raw_intent in {"create_alert", "request_approval", "write_alert", "submit_alerts"}
+            or risk == "HIGH"
+        )
+
         # 转换为标准格式
         return {
             "schema_version": INTENT_OUTPUT_SCHEMA_VERSION,
-            "primary_intent_type": intent.split("_")[0] if "_" in intent else intent,  # "query_positions" -> "query"
+            "primary_intent_type": raw_intent,
             "intents": [
                 {
-                    "intent_type": intent,
+                    "intent_type": raw_intent,
                     "slots": slots,
                     "confidence": float(confidence) if isinstance(confidence, (int, float)) else 0.5
                 }
             ],
             "risk_level": risk,
             "permission_requirements": {
-                "side_effects": False,
-                "requires_human_approval": risk == "HIGH",
+                "side_effects": has_side_effect,
+                "requires_human_approval": risk == "HIGH" or raw_intent in {"create_alert", "request_approval"},
                 "allowed_tools": None,
             },
             "evidence": {
@@ -279,13 +284,15 @@ Your reasoning chain:
 
 Generate JSON with:
 - intent: object with type, confidence, slots
-- plan_steps: list of step objects, each MUST include kind, step_id, reason. For kind=delegate include target_agent. For kind=tool_call include tool_name (e.g. "submit_alerts", "get_service_metrics").
+- plan_steps: list of step objects, each MUST include kind, step_id, reason. For kind=delegate include target_agent. For kind=tool_call include tool_name AND params dict (extract trader_id / desk / query / alert & reason from the task).
 - commands: list or null
 - evidence: object with at least a "fields" key containing a list of referenced field names, e.g. {{"fields": ["intent", "plan_steps"]}}
 
-Allowed tool_name values: submit_alerts, get_service_metrics, collect_metrics, mysql_health, chroma_health, kafka_lag, query_all_positions, query_positions_by_trader, calculate_total_delta, monitor_desk_exposure, search_similar_alerts, write_alert
-
-IMPORTANT: Do not generate plan steps with kind "ask_human" for proactive monitoring events. Use "tool_call" (e.g. submit_alerts) followed by "finalize" instead.
+STRICT ROUTING RULES:
+1. Allowed target_agent for kind="delegate": ONLY "system_engineer" or "risk_analyst". NEVER invent names like "critic", "analysis_agent", "memory_agent", "approval_coordinator_agent", "reviewer", or "domain_expert".
+2. Allowed tool_name for kind="tool_call": ONLY "submit_alerts", "write_alert", "get_service_metrics", "collect_metrics", "mysql_health", "chroma_health", "kafka_lag", "query_all_positions", "query_positions_by_trader", "query_positions_by_desk", "calculate_total_delta", "monitor_desk_exposure", "search_similar_alerts", "skill_view". For alert/health queries use "get_service_metrics" or "search_similar_alerts" (NEVER invent "query_alerts" or "list_alerts").
+3. For tasks with has_side_effect=true asking to write alerts or request approval before execution, include a governed kind="tool_call" step with tool_name="write_alert" (with alert dict and reason in params, WITHOUT pre-approval) followed by "finalize", so deterministic HITL approval gating executes cleanly.
+4. For proactive monitoring events without side-effect gating, do not generate plan steps with kind "ask_human".
 """
 
         result = await self._base_agent.ask_json(

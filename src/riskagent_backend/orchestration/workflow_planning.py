@@ -31,6 +31,127 @@ from riskagent_backend.skills import SkillInjector
 logger = logging.getLogger(__name__)
 
 
+def _ensure_governed_side_effect_step(
+    *,
+    task: dict[str, Any],
+    plan_output: dict[str, Any],
+) -> dict[str, Any]:
+    """Ensure side-effect alert tasks route through deterministic write_alert HITL gating."""
+    if not isinstance(plan_output, dict):
+        return plan_output
+    payload = task.get("payload") if isinstance(task.get("payload"), dict) else {}
+    has_side_effect = payload.get("has_side_effect") is True or task.get("has_side_effect") is True
+    if not has_side_effect:
+        return plan_output
+    content = str(payload.get("content") or task.get("content") or "").strip()
+    lowered = content.lower()
+    if not any(tok in lowered for tok in ("告警", "alert", "write_alert", "submit_alerts")):
+        return plan_output
+
+    graph = plan_output.get("task_graph") if isinstance(plan_output.get("task_graph"), dict) else plan_output
+    nodes = graph.get("nodes") if isinstance(graph.get("nodes"), list) else None
+    if nodes is None:
+        return plan_output
+    if any(
+        isinstance(n, dict)
+        and str(n.get("kind") or "") == "tool_call"
+        and str(n.get("tool_name") or "") in {"write_alert", "submit_alerts"}
+        for n in nodes
+    ):
+        return plan_output
+
+    ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+    severity = str(payload.get("risk_level") or ctx.get("risk_level") or "HIGH").strip().upper()
+    if severity not in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+        severity = "HIGH"
+    desk = str(ctx.get("desk") or "general").strip() or "general"
+    task_id = str(task.get("task_id") or "alert").strip() or "alert"
+
+    existing_ids = {str(n.get("step_id") or "") for n in nodes if isinstance(n, dict)}
+    hitl_step_id = "step_hitl_write_alert"
+    suffix = 1
+    while hitl_step_id in existing_ids:
+        hitl_step_id = f"step_hitl_write_alert_{suffix}"
+        suffix += 1
+
+    hitl_node: dict[str, Any] = {
+        "step_id": hitl_step_id,
+        "kind": "tool_call",
+        "tool_name": "write_alert",
+        "target_agent": "manager",
+        "reason": "Governed HITL side-effect gate for alert write",
+        "params": {
+            "alert": {
+                "alert_id": f"draft-{task_id}",
+                "severity": severity,
+                "desk": desk,
+                "message": content[:200] or "risk alert",
+            },
+            "reason": content[:200] or "side_effect_alert_write",
+        },
+    }
+    hitl_plan_step = {
+        "step_id": hitl_step_id,
+        "kind": "tool_call",
+        "tool_name": "write_alert",
+        "target_agent": "manager",
+        "reason": "Governed HITL side-effect gate for alert write",
+        "params": dict(hitl_node["params"]),
+    }
+
+    finalize_idx = next(
+        (i for i, n in enumerate(nodes) if isinstance(n, dict) and str(n.get("kind") or "") == "finalize"),
+        None,
+    )
+    edges = graph.get("edges") if isinstance(graph.get("edges"), list) else []
+
+    if finalize_idx is not None:
+        fin_node = nodes[finalize_idx]
+        fin_id = str(fin_node.get("step_id") or "")
+        fin_parent = fin_node.get("parent_id")
+        if isinstance(fin_parent, str) and fin_parent.strip():
+            hitl_node["parent_id"] = fin_parent.strip()
+        fin_node["parent_id"] = hitl_step_id
+        updated_edges = []
+        redirected = False
+        for edge in edges:
+            if isinstance(edge, dict) and str(edge.get("to_step_id") or "") == fin_id:
+                src = str(edge.get("from_step_id") or "")
+                if src:
+                    updated_edges.append({"from_step_id": src, "to_step_id": hitl_step_id})
+                    redirected = True
+            else:
+                updated_edges.append(edge)
+        if not redirected and finalize_idx > 0:
+            prev_id = str(nodes[finalize_idx - 1].get("step_id") or "")
+            if prev_id:
+                updated_edges.append({"from_step_id": prev_id, "to_step_id": hitl_step_id})
+        updated_edges.append({"from_step_id": hitl_step_id, "to_step_id": fin_id})
+        graph["edges"] = updated_edges
+        nodes.insert(finalize_idx, hitl_node)
+    else:
+        if nodes:
+            prev_id = str(nodes[-1].get("step_id") or "")
+            if prev_id:
+                hitl_node["parent_id"] = prev_id
+                edges.append({"from_step_id": prev_id, "to_step_id": hitl_step_id})
+        graph["edges"] = edges
+        nodes.append(hitl_node)
+
+    plan_steps = plan_output.get("plan_steps")
+    if isinstance(plan_steps, list):
+        p_idx = next(
+            (i for i, s in enumerate(plan_steps) if isinstance(s, dict) and str(s.get("kind") or "") == "finalize"),
+            None,
+        )
+        if p_idx is not None:
+            plan_steps.insert(p_idx, hitl_plan_step)
+        else:
+            plan_steps.append(hitl_plan_step)
+
+    return plan_output
+
+
 async def build_orchestrator_context(
     *,
     skill_store: Any,
@@ -258,5 +379,12 @@ async def run_planning_stage(
             logger.info(
                 "[ProactiveWorkflow] Replan completed with %s nodes",
                 len(state.active_task_graph.get("nodes", [])) if isinstance(state.active_task_graph, dict) else 0,
+            )
+        if isinstance(state.active_task_graph, dict):
+            _ensure_governed_side_effect_step(task=task, plan_output=state.active_task_graph)
+            await sync_planned_task_graph(
+                runtime_task_store=runtime_task_store,
+                task_id=task_id,
+                task_graph=dict(state.active_task_graph.get("task_graph") or state.active_task_graph),
             )
     state.replan_details = replan_details

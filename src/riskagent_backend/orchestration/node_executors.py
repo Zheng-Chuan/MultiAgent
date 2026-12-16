@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import time
 from typing import Any, Awaitable, Callable
 
@@ -81,8 +82,8 @@ class NodeExecutor:
         key = target.lower().replace("-", "_").replace(" ", "_")
         if key in self._delegate_handlers:
             return key
-        engineer_keywords = ("ops", "infra", "engineer", "health", "metric", "mysql", "kafka", "redis", "chroma", "system", "diagnostic", "diagnose", "triage")
-        analyst_keywords = ("risk", "analyst", "data", "portfolio", "calc", "exposure", "delta", "alert", "safety", "policy", "compliance", "monitor", "position", "query", "trader", "report")
+        engineer_keywords = ("ops", "infra", "engineer", "health", "metric", "mysql", "kafka", "redis", "chroma", "system", "diagnostic", "diagnose", "triage", "latency", "recovery", "remediat", "incident")
+        analyst_keywords = ("risk", "analyst", "analytical", "data", "portfolio", "calc", "exposure", "delta", "alert", "safety", "policy", "compliance", "monitor", "position", "query", "trader", "report", "critic", "review", "approval", "domain", "doc", "lesson", "summary", "coordinator")
         if any(tok in key for tok in engineer_keywords) and "system_engineer" in self._delegate_handlers:
             logger.info("Remapping drifted delegate target '%s' -> 'system_engineer'", raw_target_agent)
             return "system_engineer"
@@ -243,6 +244,72 @@ class NodeExecutor:
             return "dependency"
         return "runtime"
 
+    @staticmethod
+    def _backfill_tool_params(
+        *,
+        tool_name: str,
+        params: dict[str, Any],
+        task: dict[str, Any],
+        step_id: str,
+    ) -> dict[str, Any]:
+        """Deterministically backfill missing required tool params from task payload/context."""
+        filled = dict(params)
+        payload = task.get("payload") if isinstance(task.get("payload"), dict) else {}
+        ctx = payload.get("context") if isinstance(payload.get("context"), dict) else (
+            task.get("context") if isinstance(task.get("context"), dict) else {}
+        )
+        content = str(payload.get("content") or task.get("content") or "").strip()
+
+        if tool_name == "query_positions_by_trader" and not str(filled.get("trader_id") or "").strip():
+            tid = ctx.get("trader_id")
+            if isinstance(tid, str) and tid.strip():
+                filled["trader_id"] = tid.strip()
+            else:
+                m = re.search(r"\bTRADER-\d+\b", content, re.IGNORECASE)
+                if m:
+                    filled["trader_id"] = m.group(0).upper()
+        elif tool_name in {"query_positions_by_desk", "monitor_desk_exposure"} and not str(filled.get("desk") or "").strip():
+            desk = ctx.get("desk")
+            if isinstance(desk, str) and desk.strip():
+                filled["desk"] = desk.strip()
+            else:
+                for cand in ("Equity", "Rates", "FX", "Credit", "Commodities"):
+                    if re.search(rf"\b{cand}\b", content, re.IGNORECASE):
+                        filled["desk"] = cand
+                        break
+        elif tool_name == "search_similar_alerts" and not str(filled.get("query") or "").strip():
+            q = ctx.get("query")
+            filled["query"] = q.strip() if isinstance(q, str) and q.strip() else (content[:200] or "risk alert")
+        elif tool_name == "write_alert":
+            severity = str(payload.get("risk_level") or ctx.get("risk_level") or "HIGH").strip().upper()
+            if severity not in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+                severity = "HIGH"
+            desk = str(ctx.get("desk") or "general").strip() or "general"
+            if not isinstance(filled.get("alert"), dict) or not filled["alert"]:
+                filled["alert"] = {
+                    "alert_id": f"draft-{step_id}",
+                    "severity": severity,
+                    "desk": desk,
+                    "message": content[:200] or "risk alert",
+                }
+            if not str(filled.get("reason") or "").strip():
+                filled["reason"] = content[:200] or "side_effect_alert_write"
+        elif tool_name == "submit_alerts":
+            if not isinstance(filled.get("alerts"), list) or not filled["alerts"]:
+                severity = str(payload.get("risk_level") or ctx.get("risk_level") or "HIGH").strip().upper()
+                if severity not in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+                    severity = "HIGH"
+                desk = str(ctx.get("desk") or "general").strip() or "general"
+                filled["alerts"] = [
+                    {
+                        "alert_id": f"draft-{step_id}",
+                        "severity": severity,
+                        "desk": desk,
+                        "message": content[:200] or "risk alert",
+                    }
+                ]
+        return filled
+
     def _execute_tool_call_node(self, *, task: dict[str, Any], node: dict[str, Any], step_id: str) -> dict[str, Any]:
         tool_name = str(node.get("tool_name") or "").strip()
         if not tool_name:
@@ -250,7 +317,8 @@ class NodeExecutor:
         meta = get_tool_meta(tool_name)
         if meta is None:
             return {"status": "failed", "error": f"unknown_tool:{tool_name}", "failure_classification": "dependency"}
-        params = dict(node.get("params")) if isinstance(node.get("params"), dict) else {}
+        raw_params = dict(node.get("params")) if isinstance(node.get("params"), dict) else {}
+        params = self._backfill_tool_params(tool_name=tool_name, params=raw_params, task=task, step_id=step_id)
         # 当 HITL_AUTO_APPROVE 显式启用时，自动为 side_effect 工具注入审批
         if meta.capability == "side_effect":
             if hitl_auto_approve_enabled() and not isinstance(params.get("approval"), dict):

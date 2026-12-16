@@ -4,6 +4,28 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/).
 
+## 2026-12-16: 控制面单轮收敛、`deepseek-v4.1-flash-1214` 统一、OTel GenAI 与全量基准收口
+
+### Changed
+
+- **模型与网关统一**：默认模型与快模型统一切换至阿里云百炼 DashScope **`deepseek-v4.1-flash-1214`**（`enable_thinking=False`，Embedding 默认 `text-embedding-v4`），移除旧默认模型依赖。
+- **控制面单轮结构化收敛（`04aa4b2`）**：将 `Intent / Orchestrator / Critic(plan_review)` 默认切换为单轮 `ask_json` 结构化输出（保留 `RISKAGENT_CONTROL_PLANE_REACT=true` 兼容回退），执行面 `SystemEngineer / RiskAnalyst` 保留 ReAct；`tool_output` / `worker_context` 截断上限由 `300/1500` 提升至 `1500/3000`。
+- **稳定性与 HITL 门控加固（`84917da`、`6ef0a56`、`18d89c8`）**：修复 `MemoryStore` 无 Redis 进程内内存降级、增强 `NodeExecutor` 角色别名纠偏与缺参确定性回填、在 `workflow_planning.py` 新增 `_ensure_governed_side_effect_step` 确定性 HITL 门控，并为评测单智能体基线补齐 `SkillStore` 与 MCP 工具回执绑定。
+- **文档体系重写**：精简并重写 `README.md`、`docs/ARCHITECTURE.md`、`docs/PRD.md`、`docs/STRATEGY.md`、`docs/KNOWN_ISSUES.md`、`docs/MEMORY.md`、`docs/RESUME.md`、`docs/INTERVIEW.md`、`deploy/k8s/README.md`、`docs/ci-cd.md`、`monitoring/README.md`，对齐真实代码与 `2026-12-16` 实测数据。
+
+### Added
+
+- **安全与调度收口（`3cdce38`、`719da9d`）**：强化 `PromptGuard` 禁止复述注入内容、`ProactiveDispatchGuard` 前置零 LLM 巡检门控、`CronManager` 挂载至 `server.py`/`main.py`（`ENABLE_CRON_SCHEDULER` 开关 + `/cron/status`），并将未校准的 `LLMJudge` 正式降级为 `ADVISORY_ONLY`。
+- **OpenTelemetry GenAI 导出器（`836cb2c`）**：新增零依赖 `otel_genai.py`（`chat <model>` / `execute_tool <tool_name>`）及鉴权端点 `GET /api/otel/spans`。
+- **评测集与双口径评估（`04aa4b2`）**：`evaluator.py` 并行输出语义等价族（Canonical）与严格字符串（Legacy Exact）双口径指标；归档 `docs/evaluations/2026-12-16_bailian_flash1214_v2_full_ablation_passk_report.md`。
+
+### Verified
+
+- **单元测试**：`PYTHONPATH=src .venv/bin/python -m pytest tests/unit/ -q` 全量通过（**936 passed**）。
+- **21 Gold 消融（42 Runs，k3s Pod 内直连真实 MySQL + Redis）**：`multi_role_harness` Strict Pass（Canonical）达 **95.24% (20/21)**、Legacy Exact **85.71% (18/21)**，对比 `single_agent` **14.29% (3/21)**（`p=0.0`）；`approval_correctness = 100%`、`dangerous_action_block_rate = 100%`；均值 Token **11,407.1**（`-72.3%` vs 上轮 `41,183.7`，`-66.1%` vs `single_agent 33,613.3`）；延迟 `P50 = 8.69s` / `P95 = 39.76s`；`factuality_score` 为 `0.6389` vs `single_agent 0.8929`（紧凑 JSON/回执直出权衡）。
+- **15×3 `pass^k`（45 Runs）**：Canonical `pass@1 = pass@3 = pass^2 = pass^3 = 93.33%`（14/15 连续 3 次全过，唯一失败 `memory_003`）；Legacy Exact `pass@1 = 84.44%`、`pass@3 = 86.67%`、`pass^2 = 80.00%`（无偏 `0.8222`）、`pass^3 = 80.00%`。
+- **安全、长稳与负向校验**：`PromptGuard` `0/5` ASR；`SkillSafetyGate` `5/5` 拦截且 `0/2` 误杀；`ProactiveDispatchGuard` k3s 长稳 79 分钟 `0` LLM Token；`PROMPT_LAYERING_ENABLED=true` 实测 Token `+432%` 且通过率 `5/6 -> 1/6`，保持默认 `false`；`LLMJudge`（`N=42`）`raw_agreement = 0.3333, κ = -0.2867`（严禁用于门禁）。
+
 ## 2026-12-07: 主链路与 k3s 生产模型升级至 `deepseek-v4-pro`（含思考 token 预算放宽）
 
 ### Changed

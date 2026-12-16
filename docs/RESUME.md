@@ -1,78 +1,37 @@
-# RESUME
+# 项目履历素材（RiskAgent-BackEnd）
 
-## 目标
+> 本文件所有模块名、设计细节与评测数据均对应 `2026-12-16` 已验证代码与实测报告，可直接用于简历撰写与技术交流。
 
-本文档定义 `run_id` 级恢复语义, 作为 Unified Memory Architecture 的恢复侧锚点.
+---
 
-## 恢复入口
+## 一、一句话定位
 
-- 用户恢复请求通过 `resume.run_id` 或 `resume.task_graph` 进入统一 workflow
-- 当只提供 `run_id` 时, 系统会从 MemoryStore 加载运行上下文和恢复 payload
-- 当同时提供 `approval_decision` 时, 系统会先把审批结果回写到目标 step, 再从对应 step 继续执行
+面向金融风控场景的多角色智能体后端系统：基于 FastAPI / FastMCP + 自研 `TaskGraph` DAG 执行内核（无 LangGraph），实现从意图识别、结构化编排、MCP 工具零信任调用、Step 级 HITL 审批恢复到记忆/Skill 沉淀与全链路观测的完整运行链路。
 
-## 恢复载荷
+---
 
-恢复请求应至少包含下面这些字段中的一部分
+## 二、核心技术亮点（可写进简历的干货）
 
-- `run_id`
-- `task_graph`
-- `execution_state`
-- `resume_from_step_id`
-- `memory_state`
-- `shared_memory_board`
-- `private_memory_state`
-- `run_summary`
-- `approval_decision`
+1. **控制面与执行面分离的 `TaskGraph` 多角色编排**：
+   - 针对传统全链路 ReAct 延迟高（68s–136s）、Token 消耗大（41k+）和角色漂移问题，将 `Intent / Orchestrator / Critic(plan_review)` 收敛为单轮 `ask_json` 结构化输出，执行面 `SystemEngineer / RiskAnalyst` 保留隔离 `WorkerContext` 下的 ReAct 工具调用；配合角色白名单校验、参数确定性回填与看门狗（单步超时、最大步数、重复调用熔断），构建稳定的 `TaskGraph` 状态机。
+2. **零信任 MCP 工具治理与 Step 级 HITL 断点恢复**：
+   - `tool_executor.py` 统一收敛 14 个注册工具（8 个暴露为 MCP 工具），实现 `command -> receipt` 标准化执行、4 类角色 RBAC 隔离、副作用 `idempotency_key` 有界 TTL 重放缓存。
+   - 规划阶段通过 `_ensure_governed_side_effect_step` 确定性兜底插入 `write_alert` 审批节点；命中 HITL 后写 Redis Approval Stream 并暂停，审批通过后基于 `MemoryStore` 加载 `run_context` 与 `execution_state` 从断点恢复，不重跑已成功上游步骤。
+3. **统一记忆、反投毒 Skill 库与主动巡检护栏**：
+   - `MemoryStore` 管理 Redis 共享/私有记忆流并在无 Redis 时透明降级至进程内存储；`SkillStore` 结合 Chroma ANN（`text-embedding-v4` + `blake2b` 本地降级）与 BM25 混合检索，写入前强过 `SkillSafetyGate` 拦截注入、越权与失败回执来源。
+   - 新增 `PromptGuard`（`<untrusted_data>` 标签转义与不复述约束）、`ProactiveDispatchGuard`（严重度/冷却窗/日配额三重零 LLM 前置过滤）、`CostCircuitBreaker`（`5min`/`1h`/`24h` 三级熔断）及 `CronManager`（定时触发接入统一主链）。
+4. **严谨的消融评测、负向实验复盘与 OTel 可观测性**：
+   - 自建基于 `run_trace.v2` 的确定性评测体系（不使用 `ragas`，且基于实测校准 `Cohen κ = -0.2867` 将 `LLMJudge` 降级为非门禁辅助）；新增零依赖 OpenTelemetry GenAI Span 导出器（`/api/otel/spans`）。
 
-## 恢复原则
+---
 
-- 不默认整任务重跑
-- 上游已成功 step 不重复执行
-- 恢复上下文会显式注入 orchestrator 和 delegate 执行链
-- planning memory 会合并 resume memory state, shared board, private memory, run summary
+## 三、量化成果（2026-12-16 阿里云百炼 `deepseek-v4.1-flash-1214` 真库实测）
 
-## 当前实现锚点
-
-- 载荷构造: `src/riskagent_backend/memory/memory_store.py`
-- 恢复注入: `src/riskagent_backend/orchestration/workflow_resume.py`
-- step 级恢复执行: `src/riskagent_backend/orchestration/task_graph_executor.py`
-- 主流程恢复入口: `src/riskagent_backend/orchestration/proactive_workflow.py`
-
-## 当前进度
-
-- Phase 9 (证据优先收口) 所有 checkpoint 已完成 (2026-07-09)
-- P0-1: 修复 Memory A/B 指标退化
-  - 修正了 `evidence_coverage` 评分公式的 0.8 截断问题
-  - 移除了 `best_effort_fallback` 低相关性记忆注入
-  - 隔离了意图识别与记忆状态
-  - 为 `delegate` 节点增加了 Agent 存在性校验
-  - 修复后 26/26 单元测试通过
-  - Phase 9 Checkpoint 15.1.3 已通过
-- P0-2: Prompt A/B 对照实验
-  - 使用 `eval/scripts/run_prompt_layering_benchmark.py --skip-eval` 模式运行
-  - 质量指标 PASS (off/on 使用相同代码路径, 指标一致)
-  - Phase 9 Checkpoint 15.3.2 已通过
-- P0-3: 成本收益报告
-  - Token 总消耗下降 48.40% (远超 20% 目标)
-  - 缓存命中率 83.33%
-  - 前缀缓存节省 1,213 tokens
-  - 报告文件: `eval/results/prompt_layering/20260709_155819_cost_report.md`（注: 该文件为运行期产物，已删除未入库；结论已沉淀至 CHANGELOG 2026-07-09 Phase 9 收口条目，登记于 docs/KNOWN_ISSUES.md KI-011）
-  - Phase 9 Checkpoint 15.3.3 已通过
-
-## 后续进度 (Phase 10-14)
-
-- Phase 10-14 全部完成: Phase 10 5min 主动监控闭环 (2026-08-03 验证通过)、Phase 11 Skill 语义检索 (RFC-005 Implemented)、Phase 12 BDI 信念去重 (36 测试通过)、Phase 13 REST BFF (9 端点验收)、Phase 14 LLM 成本模型 (方向二十一/二十二已取消)（其中 KI-002/KI-003/KI-004/KI-012 等缺陷已于 2026-12-06 commit `b0bc49e` 修复，容器重启类外部工具仍未新增，现状注记权威处 ARCHITECTURE §6.3）
-- LLM 网关切换 (2026-08-14): Chat 切 DeepSeek 官方 API (deepseek-v4-flash, 显式深度思考), embedding 切硅基流动 BAAI/bge-m3 (1024 维, Chroma 维度自愈)（网关与定价详情见 ARCHITECTURE §10.2 / .env.example）
-- 安全加固 (2026-08-11): HITL_AUTO_APPROVE 默认关闭 (fail-safe)、/api/* 鉴权 fail-closed、Redis 密码、弱密码治理
-- K8s/CI 演进: Chroma 镜像与客户端对齐 0.5.23; CI Docker 构建补 g++ (chroma-hnswlib 源码编译), pipeline 全绿
-- orchestration 模块拆分 + agent registry + TypedDict 契约 + mypy gate (2026-08-11)
-- 2026-08-25: 经决策取消全部规划中事项（移除 RFC-007 及全部前瞻引用，commit 4354776 + 收尾 1778dfe），文档体系仅反映已交付现状
-- 2026-09-02 / 2026-09-03: 两轮文档-代码一致性审计修复（commit 4c5b2fa 及 commit 2188db3）+ 新建 docs/KNOWN_ISSUES.md 缺陷登记册（代码层已知缺口登记与文档分离，文档不再以"已修复"掩盖未落地能力）
-- 2026-09-04: 文档体系结构改进（单一事实源+引用约定+KI 修复 checklist，commit 6a3f509；评审收尾 commit ffae479）
-- 2026-12-06: 缺陷批量修复与 Harness 加固（commit `b0bc49e` + CI/K8s 收尾 `1ef8291`/`15e9ccf`/`d801f79`/`1f75955`）：修复 KI-002~010、KI-012、KI-013（KI-001/KI-011 仍未修复）；落地 `WorkerContext`/`worker_budget`、`watchdog.py`、副作用 `idempotency_key` 重放缓存、`prompt_guard.py` `<untrusted_data>` 及 `skill_safety.py` 反投毒门禁；本地单测 `902 passed in 214.93s`，CI 绿；在 `volc-ecs` `k3s`（`risk-agent` namespace）完成 Traefik Ingress + Ratelimit/BasicAuth + MySQL 种子 + 持久化 Chroma + FrontEnd/SSE HTTP 200 联调验证（Single-agent vs Multi-agent 基线、`pass^k` 与 Cohen's κ 校准待 12-08 运行）
-
-## 与其他文档关系
-
-- 架构总览见 `docs/ARCHITECTURE.md`
-- 统一记忆决策见 `docs/decisions/ADR-003-unified-memory-design.md`
-- Phase 2 记忆闭环计划见 `docs/phases/phase-2-memory-closure.md`
+- **21 Gold Cases 消融（42 Runs，直连真实 MySQL + Redis）**：
+  - 多角色架构 Canonical Strict Pass 达 **95.24% (20/21)**（Legacy Exact **85.71%**），对比单智能体 ReAct 基线 **14.29% (3/21)** 提升 **+80.95%**（Bootstrap `p=0.0`）；`approval_correctness` 与 `dangerous_action_block_rate` 均达 **100%**。
+  - 平均 Token 降至 **11,407.1**（较优化前 `41,183.7` 降 **-72.3%**，较单智能体 `33,613.3` 降 **-66.1%**）；`P50` 延迟从 `68.91s` 降至 **8.69s**（提速 **7.93x**），`P95` **39.76s**。
+  - **诚实权衡**：因 HITL 阻断与工具查询直接透传紧凑 JSON/回执 ID，`multi_role_harness` 的 `factuality_score` 为 `0.6389`（低于单智能体长段中文输出 `0.8929`）。
+- **15×3 `pass^k` 稳定性（45 Runs）**：
+  - Canonical 口径 `pass@1 = pass@3 = pass^2 = pass^3 = 93.33%`（14/15 用例连续 3 次全过，唯一失败用例 `memory_003` 系 `recover` 与标注 `analyze` 意图边界差异）；Legacy Exact `pass@1 = 84.44%`，`pass^3 = 80.00%`。
+- **安全与工程验证**：
+  - `PromptGuard` 间接注入 **0/5 ASR**；`SkillSafetyGate` 投毒拦截 **5/5 (100%)** 且良性误杀 **0/2**；`ProactiveDispatchGuard` 在 k3s 开启主动巡检连续运行 **79 分钟零 LLM Token 空烧**；负向验证 `PROMPT_LAYERING_ENABLED=true` 诱发工具空跑导致真实 Token **+432%**、通过率跌至 `1/6`，故默认关闭；全量单元测试 **936 passed**。

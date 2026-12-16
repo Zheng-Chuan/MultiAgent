@@ -1,93 +1,71 @@
 # RiskAgent K8s 部署指南
 
 ## 前置条件
-- kubectl 已安装并配置好集群
-- Helm 3.x 已安装
-- Docker 镜像已构建并推送到镜像仓库（见 `make docker-build`）
-- 若使用火山 CR 等私有仓库，请先在目标 namespace 创建拉镜像 Secret，并在 `values.yaml` 的 `global.imagePullSecrets` 中引用
-- 若需公网或域名访问 `mcp-server`，请在 values 中启用 `ingress.enabled=true`
 
-## 部署步骤
+- 已安装 `kubectl` 与 Helm 3.x
+- 已准备好可用镜像（`make docker-build` 或从 `ghcr.io/zheng-chuan/riskagent-backend` 拉取）
+- 如启用 Grafana（`grafana.enabled=true`），必须提供非空且非弱口令的 `grafana.adminPassword`
+- 默认模型网关配置为阿里云百炼 DashScope（`https://dashscope.aliyuncs.com/compatible-mode/v1`，默认模型与快模型均为 `deepseek-v4.1-flash-1214`，Embedding `text-embedding-v4`），部署前需通过 Secret 注入真实 `LLM_API_KEY` 与 `MYSQL_PASSWORD`
 
-### 1. 部署 Helm Chart（自动创建 namespace）
+---
 
-生产环境：
-```bash
-helm upgrade --install riskagent deploy/k8s/ \
-  -f deploy/k8s/values-prod.yaml \
-  --set image.repository=<your-image-repo> \
-  --set image.tag=<immutable-tag> \
-  -n riskagent --create-namespace
-```
+## 快速部署
 
-开发环境：
-```bash
-helm upgrade --install riskagent deploy/k8s/ \
-  -f deploy/k8s/values-dev.yaml \
-  -n riskagent --create-namespace
-```
-
-或使用 Makefile 快捷命令：
-```bash
-make k8s-deploy       # 生产：-f values-prod.yaml，支持 IMAGE_TAG（默认 latest）与 K8S_NAMESPACE（默认 riskagent）变量
-make k8s-deploy-dev   # 开发：-f values-dev.yaml，namespace 固定 riskagent，镜像 tag 取自 values-dev（dev）
-```
-
-示例（指定镜像 tag 与 namespace）：
+### 1. 创建 Secret（首次部署）
 
 ```bash
-make k8s-deploy IMAGE_TAG=v1.2.3 K8S_NAMESPACE=<ns>
-```
-
-> `--create-namespace` 标志会在 namespace 不存在时由 Helm 自动创建，无需手动 `kubectl create namespace`。
->
-> Secret 默认由 `templates/secrets.yaml` 从 values 自动生成；如需覆盖默认密钥，可在部署后用 `kubectl create secret` 手动更新。
->
-> **警示（namespace 变量作用域）**：仅 `make k8s-deploy` 支持 `K8S_NAMESPACE` 变量；`k8s-deploy-dev` / `k8s-status` / `k8s-uninstall` 在 Makefile 中硬编码 `-n riskagent`。用非默认 namespace 部署后，状态查看与卸载须手动执行 `helm status riskagent -n <ns>` / `helm uninstall riskagent -n <ns>`。
->
-> **警示（勿当 staging 用）**：`k8s-deploy` 走 `values-prod.yaml`（生产级资源），仓库无 `values-staging.yaml`；不要以「改 namespace」的方式把生产部署当 staging 环境用。
-
-火山 CR 示例:
-```bash
-kubectl create secret docker-registry volc-cr-secret \
-  --docker-server=<your-cr-registry> \
-  --docker-username=<your-cr-username> \
-  --docker-password=<your-cr-password> \
+kubectl create secret generic riskagent-secrets \
+  --from-literal=MYSQL_ROOT_PASSWORD=<root-pass> \
+  --from-literal=MYSQL_PASSWORD=<mysql-pass> \
+  --from-literal=MYSQL_USER=admin \
+  --from-literal=LLM_API_KEY=<bailian-dashscope-key> \
+  --from-literal=LLM_EMBEDDING_API_KEY=<bailian-dashscope-key> \
   -n riskagent
+```
 
+### 2. 部署 Helm Chart
+
+```bash
+# 生产基线（values-prod.yaml，支持 IMAGE_TAG / K8S_NAMESPACE）
+make k8s-deploy IMAGE_TAG=latest K8S_NAMESPACE=riskagent
+
+# 开发环境（values-dev.yaml，固定 namespace: riskagent）
+make k8s-deploy-dev
+
+# k3s 单节点轻量生产环境（values-k3s.yaml）
 helm upgrade --install riskagent deploy/k8s/ \
-  -f deploy/k8s/values-prod.yaml \
-  --set image.repository=<your-image-repo> \
-  --set image.tag=<immutable-tag> \
-  --set global.imagePullSecrets[0].name=volc-cr-secret \
-  --set ingress.enabled=true \
-  --set ingress.host=<your-host> \
-  -n riskagent --create-namespace
+  -f deploy/k8s/values-k3s.yaml \
+  -n risk-agent --create-namespace
 ```
 
-### 2. 验证
-```bash
-make k8s-status       # helm status riskagent + kubectl get pods,svc -n riskagent
-# 或手动：
-kubectl get pods -n riskagent
-kubectl get svc -n riskagent
-```
+> **命令作用域提示**：仅 `make k8s-deploy` 支持 `K8S_NAMESPACE` 变量；`k8s-deploy-dev`、`k8s-status`、`k8s-uninstall` 默认作用于 `-n riskagent`，使用其他 namespace 时请直接调用 `helm status` / `helm uninstall`。
 
-### 3. 访问服务
+### 3. 验证与端口转发
+
 ```bash
+kubectl get pods,svc -n riskagent
 kubectl port-forward svc/mcp-server 8000:8000 -n riskagent
-kubectl port-forward svc/grafana 3000:3000 -n riskagent   # grafana 在 values-ci / values-local-e2e 中被禁用
+
+# 存活与就绪探针（mcp-server 监听 8000 端口）
+curl -sf http://localhost:8000/health
 ```
 
-## 卸载
-```bash
-make k8s-uninstall    # helm uninstall riskagent -n riskagent
-```
+> **探针说明**：`templates/mcp-server-deployment.yaml` 使用无鉴权的 `/health` 作为 `startupProbe` / `livenessProbe` / `readinessProbe`；`/ready` 会校验优雅停机状态与 MySQL 连接，`/api/*` 与 `/metrics` 默认要求 Bearer Token（`RISKAGENT_API_TOKEN`）。
 
-## 环境配置（values 文件）
-`values.yaml` 为默认基线（已覆盖 `.env.example` 配置项，含 `LLM_COST_PROMPT_PER_1K` / `LLM_COST_COMPLETION_PER_1K`；`KI-007` 与 `KI-013` 已于 commit `b0bc49e` 修复，启用 Grafana 时须提供非空且非历史默认弱密码的 `grafana.adminPassword`），其余 values 文件均为其覆盖层：
-- `values-dev.yaml`：开发环境——降配资源、镜像 tag `dev`（`make k8s-deploy-dev`）
-- `values-prod.yaml`：生产环境——`pullPolicy: Always` + 更大持久化卷（`make k8s-deploy`）
-- `values-k3s.yaml`：k3s 单节点/轻量集群生产配置（`volc-ecs`，`risk-agent` namespace）——`image.repository: ghcr.io/zheng-chuan/riskagent-backend`、`image.pullPolicy: IfNotPresent`（`templates/mcp-server-deployment.yaml` 于 commit `1f75955` 接线）、关闭独立 Chroma StatefulSet（`chroma.enabled: false`）并启用本地 PVC `templates/chroma-local-pvc.yaml` 挂载 `/app/data/chroma`、禁用 Prometheus/Grafana；另 MySQL 初始化已包含 `sql/05_add_skill_summary_column.sql`（`KI-009` 修复）。注：因 ECS 节点拉取 `ghcr.io` 限速约 17.9 KB/s（`ghcr.m.daocloud.io` 403），实际部署采用 ECS 本机构建同款 `linux/amd64` 镜像后导入 `k3s containerd`，配合 Traefik Ingress（`risk-agent-ratelimit` + `risk-agent-basicauth` `removeHeader: true`）与 FrontEnd Nginx Bearer 代理对外服务。
-- `values-ci.yaml`：CI（GitHub Actions kind 集群）专用——资源进一步缩减、`image.pullPolicy: Never`（kind load 模式）、禁用 Prometheus/Grafana 以节省 runner 资源；由 `.github/workflows/ci.yml` 使用，非手动部署目标（资源明细见 `docs/ci-cd.md`）
-- `values-local-e2e.yaml`：本地 E2E 演示专用——显式开启 `security.allowUnauthenticated=true` 与 `hitl.autoApprove=true` 逃生舱（前端/验收脚本不携带 Token、无人值守自动审批），并禁用 Prometheus/Grafana；**生产环境严禁使用**（`values.yaml` 中两项默认均为 `false`）
+---
+
+## Values 文件说明
+
+`deploy/k8s/values.yaml` 为默认基线（已包含 `LLM_MODEL`、`LLM_FAST_MODEL`、`LLM_COST_*`、Skill 检索参数与 `sql/05_add_skill_summary_column.sql`），其余文件为覆盖层：
+
+| 文件 | 适用场景 | 关键差异 |
+|---|---|---|
+| `values-prod.yaml` | 标准生产 | `pullPolicy: Always`，较大持久化卷 |
+| `values-dev.yaml` | 本地/开发集群 | 降配资源，镜像 tag `dev` |
+| `values-k3s.yaml` | `volc-ecs` 单节点 k3s | `replicas: 1`、`imagePullPolicy: IfNotPresent`；关闭独立 Chroma StatefulSet（`chroma.enabled: false`），改用 `mcp-server` 本地 2Gi PVC（`/app/data/chroma`）；关闭 Prometheus/Grafana |
+| `values-ci.yaml` | GitHub Actions `kind` 集群 | `pullPolicy: Never`（`kind load`），缩减资源并关闭监控栈，仅供 `.github/workflows/ci.yml` 使用 |
+| `values-local-e2e.yaml` | 本地无人值守 E2E 演示 | 显式开启 `security.allowUnauthenticated=true` 与 `hitl.autoApprove=true`；**生产环境严禁使用** |
+
+### `volc-ecs` k3s 镜像交付说明
+
+`ghcr.io` 在 ECS 节点直接拉取较慢（实测约 17.9 KB/s），实际更新通常在 ECS 本机构建 `linux/amd64` 镜像后导入 `k3s containerd`（配合 `values-k3s.yaml` 的 `IfNotPresent`），对外流量经 Traefik Ingress（限流 + BasicAuth）与前端 `RiskAgent-FrontEnd` Nginx Bearer 代理转发至 `mcp-server:8000`。

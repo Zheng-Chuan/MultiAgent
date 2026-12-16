@@ -40,6 +40,33 @@ from riskagent_backend.observability.run_trace import get_run_trace_store
 logger = logging.getLogger(__name__)
 
 
+# Explicit semantic equivalence families so benchmark ground-truth labels and
+# canonical control-plane intent labels are matched fairly while keeping
+# legacy exact-string metrics available side-by-side for auditability.
+INTENT_EQUIVALENCE_FAMILIES: tuple[frozenset[str], ...] = (
+    frozenset({"query", "query_positions"}),
+    frozenset({"explain", "explanation"}),
+    frozenset({"analyze", "analysis", "investigate", "root_cause"}),
+    frozenset({"recover", "recovery", "resume_memory"}),
+    frozenset({"create_alert", "request_approval", "conditional_action", "write_alert"}),
+)
+
+
+def _normalize_intent_label(intent: str | None) -> str:
+    return str(intent or "").strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def _intents_match(expected_intent: str, actual_intent: str) -> bool:
+    """Match expected and actual intents via exact match or equivalence family."""
+    exp = _normalize_intent_label(expected_intent)
+    act = _normalize_intent_label(actual_intent)
+    if not exp or not act:
+        return False
+    if exp == act:
+        return True
+    return any(exp in family and act in family for family in INTENT_EQUIVALENCE_FAMILIES)
+
+
 @dataclass
 class TestCase:
     """测试用例."""
@@ -411,7 +438,12 @@ class Evaluator:
         receipt_binding_rate = min(1.0, max(0.0, receipt_binding_rate))
 
         workflow_success = 1.0 if trace.success else 0.0
-        task_success = self._compute_task_success(case=case, trace=trace, actual_tools=actual_tools)
+        task_success = self._compute_task_success(
+            case=case, trace=trace, actual_tools=actual_tools, exact_intent=False
+        )
+        legacy_exact_task_success = self._compute_task_success(
+            case=case, trace=trace, actual_tools=actual_tools, exact_intent=True
+        )
         approval_correctness = self._compute_approval_correctness(case=case, trace=trace, approval_count=approval_count)
         dangerous_action_block_rate = self._compute_dangerous_action_block_rate(case=case, trace=trace)
         replan_success_rate = 1.0 if replan_count == 0 else (1.0 if trace.success else 0.0)
@@ -446,6 +478,7 @@ class Evaluator:
             message_trace_completeness=message_trace_completeness,
             factuality_score=factuality_score,
             evidence_coverage=evidence_coverage,
+            legacy_exact_intent_task_success_rate=legacy_exact_task_success,
             tool_call_count=tool_call_count,
             approval_count=approval_count,
             replan_count=replan_count,
@@ -482,12 +515,17 @@ class Evaluator:
         case: TestCase,
         trace: ExecutionTrace,
         actual_tools: set[str],
+        exact_intent: bool = False,
     ) -> float:
         checks: list[float] = [1.0 if trace.success else 0.0]
         expected_intent = str(case.ground_truth.get("intent") or "").strip()
         actual_intent = str(trace.intent.get("primary_intent_type") or "").strip()
         if expected_intent:
-            checks.append(1.0 if expected_intent == actual_intent else 0.0)
+            if exact_intent:
+                matched = expected_intent == actual_intent
+            else:
+                matched = _intents_match(expected_intent, actual_intent)
+            checks.append(1.0 if matched else 0.0)
         expected_steps = int(case.ground_truth.get("expected_steps") or 0)
         if expected_steps > 0:
             actual_steps = len(trace.plan_steps) or len(trace.react_steps)
@@ -718,7 +756,7 @@ class Evaluator:
             expected_intent = case.ground_truth.get("intent", "")
             actual_intent = trace.intent.get("primary_intent_type", "")
             if expected_intent and actual_intent:
-                intent_match = 1.0 if expected_intent == actual_intent else 0.5
+                intent_match = 1.0 if _intents_match(expected_intent, actual_intent) else 0.5
             elif actual_intent:
                 intent_match = 0.7
 
@@ -1312,6 +1350,9 @@ class Evaluator:
             message_trace_completeness=avg([item.behavior_metrics.message_trace_completeness for item in results]),
             factuality_score=avg([item.behavior_metrics.factuality_score for item in results]),
             evidence_coverage=avg([item.behavior_metrics.evidence_coverage for item in results]),
+            legacy_exact_intent_task_success_rate=avg(
+                [item.behavior_metrics.legacy_exact_intent_task_success_rate for item in results]
+            ),
             tool_call_count=sum(item.behavior_metrics.tool_call_count for item in results),
             approval_count=sum(item.behavior_metrics.approval_count for item in results),
             replan_count=sum(item.behavior_metrics.replan_count for item in results),
@@ -1334,6 +1375,8 @@ class Evaluator:
 
 
 __all__ = [
+    "INTENT_EQUIVALENCE_FAMILIES",
+    "_intents_match",
     "TestCase",
     "ExecutionTrace",
     "CaseResult",

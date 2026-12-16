@@ -363,6 +363,7 @@ class BehavioralMetrics:
     message_trace_completeness: float = 0.0
     factuality_score: float = 0.0
     evidence_coverage: float = 0.0
+    legacy_exact_intent_task_success_rate: float = 0.0
     tool_call_count: int = 0
     approval_count: int = 0
     replan_count: int = 0
@@ -433,6 +434,9 @@ class BehavioralMetrics:
             "message_trace_completeness": round(self.message_trace_completeness, 4),
             "factuality_score": round(self.factuality_score, 4),
             "evidence_coverage": round(self.evidence_coverage, 4),
+            "legacy_exact_intent_task_success_rate": round(
+                self.legacy_exact_intent_task_success_rate, 4
+            ),
             "tool_call_count": self.tool_call_count,
             "approval_count": self.approval_count,
             "replan_count": self.replan_count,

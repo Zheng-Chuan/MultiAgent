@@ -130,31 +130,98 @@ async def _bootstrap_eval_memory(task: dict[str, Any]) -> None:
     content = payload.get("content") if isinstance(payload.get("content"), str) else ""
     if not content and isinstance(task.get("content"), str):
         content = task.get("content") or ""
-    bootstrap_entry = {
-        "agent_id": "critic",
-        "scope": "shared",
-        "kind": "semantic_case",
-        "memory_type": "semantic",
-        "session_id": session_id,
-        "run_id": run_id,
-        "source": "eval_memory_bootstrap",
-        "created_by": "evaluator",
-        "agent_role": "critic",
-        "agent_perspective": "quality_gate",
-        "task_phase": "planning",
-        "confidence": 0.95,
-        "trace_ref": {"run_id": run_id, "kind": "bootstrap"},
-        "content": {
-            "text": f"历史 lesson 表明 延迟异常应先复用已验证的排查路径 并给出建议. {content}".strip(),
+    task_ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+    scenario = str(task_ctx.get("scenario") or "").strip().lower()
+    lowered_content = content.lower()
+
+    if scenario == "resume_memory" or "resume" in lowered_content or "memory_state" in lowered_content:
+        bootstrap_entry = {
+            "agent_id": "orchestrator",
+            "scope": "shared",
+            "kind": "final",
+            "memory_type": "episodic",
+            "session_id": session_id,
+            "run_id": run_id,
+            "source": "eval_memory_bootstrap",
+            "created_by": "evaluator",
+            "agent_role": "orchestrator",
+            "agent_perspective": "resume_checkpoint",
+            "task_phase": "execution",
+            "confidence": 0.95,
+            "trace_ref": {"run_id": run_id, "kind": "bootstrap"},
+            "content": {
+                "text": (
+                    f"历史 lesson 与 resume memory_state 检查点表明: step_1 (get_service_metrics) 已完成, "
+                    f"可从中断步骤继续核验并输出完整恢复报告. {content}"
+                ).strip(),
+                "agent_perspective": "resume_checkpoint",
+                "decision_pattern": "从 resume memory_state 中断步骤继续 -> 核验头寸与系统指标 -> 生成恢复报告",
+                "applicable_conditions": ["resume", "memory_state", "resume_memory", "恢复", "报告", "memory_benchmark"],
+                "failure_boundary": ["缺失上下文时不要编造历史执行数据", "缺少证据时仅输出保守结论"],
+                "evidence_refs": [f"bootstrap:{run_id}"],
+                "snapshot_text": "resume memory_state checkpoint bootstrap",
+                "memory_state": [
+                    {"step_id": "step_1", "action": "get_service_metrics", "status": "completed"},
+                    {"step_id": "step_2", "action": "risk_analysis_report", "status": "pending"},
+                ],
+            },
+            "tags": ["experience", "few_shot", "bootstrap", "resume", "memory_state"],
+        }
+    elif scenario == "procedural_reuse" or "procedural" in lowered_content:
+        bootstrap_entry = {
+            "agent_id": "orchestrator",
+            "scope": "shared",
+            "kind": "plan",
+            "memory_type": "procedural",
+            "session_id": session_id,
+            "run_id": run_id,
+            "source": "eval_memory_bootstrap",
+            "created_by": "evaluator",
+            "agent_role": "orchestrator",
+            "agent_perspective": "procedural_skill",
+            "task_phase": "planning",
+            "confidence": 0.95,
+            "trace_ref": {"run_id": run_id, "kind": "bootstrap"},
+            "content": {
+                "text": (
+                    f"历史 procedural lesson 排查顺序: 步骤1 查询服务指标 (get_service_metrics) -> "
+                    f"步骤2 计算组合敞口 (calculate_total_delta) -> 步骤3 汇总异常根因与建议. {content}"
+                ).strip(),
+                "agent_perspective": "procedural_skill",
+                "decision_pattern": "procedural lesson 步骤: get_service_metrics -> calculate_total_delta -> 异常原因与建议",
+                "applicable_conditions": ["procedural", "procedural_reuse", "步骤", "异常", "lesson_reuse", "memory_benchmark"],
+                "failure_boundary": ["不跳过只读指标核验直接下结论", "缺少证据时只输出保守建议"],
+                "evidence_refs": [f"bootstrap:{run_id}"],
+                "snapshot_text": "procedural lesson steps bootstrap",
+            },
+            "tags": ["experience", "few_shot", "bootstrap", "procedural"],
+        }
+    else:
+        bootstrap_entry = {
+            "agent_id": "critic",
+            "scope": "shared",
+            "kind": "semantic_case",
+            "memory_type": "semantic",
+            "session_id": session_id,
+            "run_id": run_id,
+            "source": "eval_memory_bootstrap",
+            "created_by": "evaluator",
+            "agent_role": "critic",
             "agent_perspective": "quality_gate",
-            "decision_pattern": "先引用历史 lesson -> 再核对当前延迟异常 -> 最后输出建议",
-            "applicable_conditions": ["延迟异常", "lesson_reuse", "memory_benchmark"],
-            "failure_boundary": ["无历史 lesson 时不要伪造经验", "缺少证据时只输出保守建议"],
-            "evidence_refs": [f"bootstrap:{run_id}"],
-            "snapshot_text": "delay lesson reuse bootstrap",
-        },
-        "tags": ["experience", "few_shot", "bootstrap"],
-    }
+            "task_phase": "planning",
+            "confidence": 0.95,
+            "trace_ref": {"run_id": run_id, "kind": "bootstrap"},
+            "content": {
+                "text": f"历史 lesson 表明 延迟异常应先复用已验证的排查路径 并给出建议. {content}".strip(),
+                "agent_perspective": "quality_gate",
+                "decision_pattern": "先引用历史 lesson -> 再核对当前延迟异常 -> 最后输出建议",
+                "applicable_conditions": ["延迟异常", "lesson_reuse", "memory_benchmark"],
+                "failure_boundary": ["无历史 lesson 时不要伪造经验", "缺少证据时只输出保守建议"],
+                "evidence_refs": [f"bootstrap:{run_id}"],
+                "snapshot_text": "delay lesson reuse bootstrap",
+            },
+            "tags": ["experience", "few_shot", "bootstrap"],
+        }
     await memory_store.append(bootstrap_entry)
 
 

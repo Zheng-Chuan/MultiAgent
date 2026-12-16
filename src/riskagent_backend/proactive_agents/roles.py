@@ -11,8 +11,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import time
 from typing import Any
 
 from riskagent_backend.proactive_agents.base import (
@@ -37,6 +39,33 @@ from riskagent_backend.prompts.agent_prompts import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+_SINGLE_SHOT_CANONICAL_INTENTS: tuple[str, ...] = (
+    "query_positions",
+    "calculate_risk",
+    "system_status",
+    "query_alerts",
+    "explain",
+    "investigate",
+    "analyze",
+    "root_cause",
+    "recover",
+    "create_alert",
+    "request_approval",
+    "conditional_action",
+    "query",
+)
+
+
+def _use_control_plane_react() -> bool:
+    """控制面 Agent (Intent/Orchestrator/Critic) 是否启用多步 ReAct 循环."""
+    return os.getenv("RISKAGENT_CONTROL_PLANE_REACT", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 def _effective_role_max_tokens(default_tokens: int) -> int:
@@ -107,18 +136,102 @@ class ProactiveIntentAgent(BaseProactiveAgent):
         task: dict[str, Any],
         metadata: dict[str, Any] | None = None,
     ) -> ProactiveAgentResult:
-        """识别任务意图(使用 ReAct 循环)."""
+        """识别任务意图(默认单次结构化输出, 可通过 RISKAGENT_CONTROL_PLANE_REACT=true 切回 ReAct)."""
+        payload = task.get("payload") if isinstance(task.get("payload"), dict) else {}
+        content = payload.get("content") if isinstance(payload.get("content"), str) else ""
+        if not content and isinstance(task.get("content"), str):
+            content = str(task.get("content") or "")
+
         self.add_belief(
-            content={"task_id": task.get("task_id"), "content": task.get("payload", {}).get("content", "")},
+            content={"task_id": task.get("task_id"), "content": content},
             source="user_input",
         )
-        
-        return await self.run_with_react(
-            task=task,
-            context={"metadata": metadata},
-            max_tokens=None,  # 不限制 token 数,让模型(当前为 deepseek-v4-pro)自由输出
-            max_steps=5,
-        )
+
+        if _use_control_plane_react():
+            return await self.run_with_react(
+                task=task,
+                context={"metadata": metadata},
+                max_tokens=None,
+                max_steps=5,
+            )
+
+        self.clear_llm_interactions()
+        task_type = payload.get("type") if isinstance(payload.get("type"), str) else task.get("type")
+        task_context = payload.get("context") if isinstance(payload.get("context"), dict) else task.get("context")
+        if not isinstance(task_context, dict):
+            task_context = {}
+
+        canonical_list = json.dumps(list(_SINGLE_SHOT_CANONICAL_INTENTS), ensure_ascii=False)
+        prompt = f"""Classify the user task intent and extract entities in a single structured JSON response.
+
+Task content: {content}
+Task type: {task_type or "unknown"}
+Task context: {json.dumps(task_context, ensure_ascii=False)}
+Metadata: {json.dumps(metadata or {}, ensure_ascii=False)}
+
+Generate a SIMPLE JSON with ONLY these 4 fields:
+- intent: canonical action type chosen strictly from {canonical_list}
+- slots: extracted entities as key-value pairs (e.g. trader_id, desk, limit)
+- confidence: 0.0 to 1.0
+- risk: "LOW", "MEDIUM", or "HIGH"
+
+Example:
+{{
+  "intent": "query_positions",
+  "slots": {{"trader_id": "TRADER-001"}},
+  "confidence": 0.95,
+  "risk": "LOW"
+}}"""
+
+        start_time = time.time()
+        try:
+            result = await self._base_agent.ask_json(
+                user_prompt=prompt,
+                max_tokens=None,
+                stage="single_shot_intent",
+            )
+            latency_ms = int((time.time() - start_time) * 1000)
+            output = self._convert_to_standard_format(
+                result.output if isinstance(result.output, dict) else {}
+            )
+            usage = result.usage if isinstance(result.usage, dict) else {}
+            tokens_used = int(usage.get("total_tokens") or 0)
+            self.record_llm_interaction(
+                interaction_type="single_shot",
+                system_prompt=self._system_prompt,
+                user_prompt=prompt,
+                raw_response=json.dumps(output, ensure_ascii=False),
+                parsed_output=output,
+                latency_ms=latency_ms,
+                tokens_used=tokens_used,
+                model=self._model or "",
+                success=True,
+            )
+            return ProactiveAgentResult(
+                ok=True,
+                output=output,
+                bdi_state=self.get_bdi_state(),
+                llm_interactions=self.get_llm_interactions(),
+            )
+        except Exception as exc:
+            latency_ms = int((time.time() - start_time) * 1000)
+            self.record_llm_interaction(
+                interaction_type="single_shot",
+                system_prompt=self._system_prompt,
+                user_prompt=prompt,
+                raw_response="",
+                parsed_output={},
+                latency_ms=latency_ms,
+                model=self._model or "",
+                success=False,
+                error=str(exc),
+            )
+            return ProactiveAgentResult(
+                ok=False,
+                output={"error": str(exc)},
+                bdi_state=self.get_bdi_state(),
+                llm_interactions=self.get_llm_interactions(),
+            )
 
     async def _generate_final_answer(self, task: dict[str, Any], history: list) -> dict[str, Any]:
         """生成意图识别结果(简化格式)."""
@@ -253,18 +366,121 @@ class ProactiveOrchestratorAgent(BaseProactiveAgent):
         task: dict[str, Any],
         context: dict[str, Any] | None = None,
     ) -> ProactiveAgentResult:
-        """编排任务(使用 ReAct 循环)."""
+        """编排任务(默认单次结构化输出, 可通过 RISKAGENT_CONTROL_PLANE_REACT=true 切回 ReAct)."""
         self.add_belief(
             content={"task_id": task.get("task_id"), "context": context},
             source="orchestration_request",
         )
-        
-        return await self.run_with_react(
-            task=task,
-            context=context,
-            max_tokens=_effective_role_max_tokens(4096),
-            max_steps=5,
-        )
+
+        if _use_control_plane_react():
+            return await self.run_with_react(
+                task=task,
+                context=context,
+                max_tokens=_effective_role_max_tokens(4096),
+                max_steps=5,
+            )
+
+        from riskagent_backend.contracts import normalize_orchestrator_output
+
+        self.clear_llm_interactions()
+        ctx = context if isinstance(context, dict) else {}
+        memory_summary = ctx.get("memory") if isinstance(ctx.get("memory"), dict) else {}
+        skills_ctx = ctx.get("skills") if isinstance(ctx.get("skills"), dict) else {}
+        skills_list = skills_ctx.get("skills") if isinstance(skills_ctx.get("skills"), list) else []
+        summarized_context: dict[str, Any] = {
+            "phase": ctx.get("phase") or "plan",
+            "intent": ctx.get("intent") if isinstance(ctx.get("intent"), dict) else {},
+            "memory_state": {
+                "used_hit_count": memory_summary.get("used_hit_count", 0),
+                "summary_text": memory_summary.get("summary_text") or memory_summary.get("text") or "",
+                "lessons": memory_summary.get("few_shot_examples") or [],
+                "shared_board": memory_summary.get("shared_board") or {},
+            },
+            "skills_summary": [
+                {
+                    "skill_id": s.get("skill_id"),
+                    "name": s.get("name"),
+                    "summary": s.get("summary"),
+                }
+                for s in skills_list[:5]
+                if isinstance(s, dict)
+            ],
+        }
+        if isinstance(ctx.get("critic"), dict):
+            summarized_context["critic_feedback"] = ctx["critic"]
+        if isinstance(ctx.get("resume_context"), dict):
+            summarized_context["resume_context"] = ctx["resume_context"]
+        if isinstance(ctx.get("event_context"), dict):
+            summarized_context["event_context"] = ctx["event_context"]
+
+        prompt = f"""Generate the orchestration plan directly in a single structured JSON response.
+
+Task: {json.dumps(task, ensure_ascii=False)}
+
+Context summary: {json.dumps(summarized_context, ensure_ascii=False)}
+
+Generate JSON with:
+- intent: object with type, confidence, slots
+- plan_steps: list of step objects, each MUST include kind, step_id, reason. For kind=delegate include target_agent. For kind=tool_call include tool_name AND params dict (extract trader_id / desk / query / alert & reason from the task).
+- commands: list or null
+- evidence: object with at least a "fields" key containing a list of referenced field names, e.g. {{"fields": ["intent", "plan_steps"]}}
+
+STRICT ROUTING RULES:
+1. Allowed target_agent for kind="delegate": ONLY "system_engineer" or "risk_analyst". NEVER invent names like "critic", "analysis_agent", "memory_agent", "approval_coordinator_agent", "reviewer", or "domain_expert".
+2. Allowed tool_name for kind="tool_call": ONLY "submit_alerts", "write_alert", "get_service_metrics", "collect_metrics", "mysql_health", "chroma_health", "kafka_lag", "query_all_positions", "query_positions_by_trader", "query_positions_by_desk", "calculate_total_delta", "monitor_desk_exposure", "search_similar_alerts", "skill_view". For alert/health queries use "get_service_metrics" or "search_similar_alerts" (NEVER invent "query_alerts" or "list_alerts").
+3. For tasks with has_side_effect=true asking to write alerts or request approval before execution, include a governed kind="tool_call" step with tool_name="write_alert" (with alert dict and reason in params, WITHOUT pre-approval) followed by "finalize", so deterministic HITL approval gating executes cleanly.
+4. For proactive monitoring events without side-effect gating, do not generate plan steps with kind "ask_human".
+"""
+
+        start_time = time.time()
+        try:
+            result = await self._base_agent.ask_json(
+                user_prompt=prompt,
+                max_tokens=_effective_role_max_tokens(4096),
+                stage="single_shot_orchestrate",
+            )
+            latency_ms = int((time.time() - start_time) * 1000)
+            output = normalize_orchestrator_output(
+                result.output if isinstance(result.output, dict) else {}
+            )
+            usage = result.usage if isinstance(result.usage, dict) else {}
+            tokens_used = int(usage.get("total_tokens") or 0)
+            self.record_llm_interaction(
+                interaction_type="single_shot",
+                system_prompt=self._system_prompt,
+                user_prompt=prompt,
+                raw_response=json.dumps(output, ensure_ascii=False),
+                parsed_output=output,
+                latency_ms=latency_ms,
+                tokens_used=tokens_used,
+                model=self._model or "",
+                success=True,
+            )
+            return ProactiveAgentResult(
+                ok=True,
+                output=output,
+                bdi_state=self.get_bdi_state(),
+                llm_interactions=self.get_llm_interactions(),
+            )
+        except Exception as exc:
+            latency_ms = int((time.time() - start_time) * 1000)
+            self.record_llm_interaction(
+                interaction_type="single_shot",
+                system_prompt=self._system_prompt,
+                user_prompt=prompt,
+                raw_response="",
+                parsed_output={},
+                latency_ms=latency_ms,
+                model=self._model or "",
+                success=False,
+                error=str(exc),
+            )
+            return ProactiveAgentResult(
+                ok=False,
+                output={"error": str(exc)},
+                bdi_state=self.get_bdi_state(),
+                llm_interactions=self.get_llm_interactions(),
+            )
 
     async def _generate_final_answer(self, task: dict[str, Any], history: list) -> dict[str, Any]:
         """生成编排计划."""
@@ -363,7 +579,7 @@ class ProactiveCriticAgent(BaseProactiveAgent):
         final_output: dict[str, Any] | None = None,
         phase: str = "plan_review",
     ) -> ProactiveAgentResult:
-        """评审计划(使用 ReAct 循环)."""
+        """评审计划(默认单次结构化输出, 可通过 RISKAGENT_CONTROL_PLANE_REACT=true 切回 ReAct)."""
         self.add_belief(
             content={"plan": orchestrator.get("plan_steps", [])},
             source="orchestrator_plan",
@@ -380,20 +596,105 @@ class ProactiveCriticAgent(BaseProactiveAgent):
                 ok=bool(output.get("ok")),
                 output=output,
                 bdi_state=self.get_bdi_state(),
-                llm_interactions=self.get_llm_interactions(),
+                llm_interactions=[],
             )
 
-        return await self.run_with_react(
-            task=task,
-            context={
-                "orchestrator_plan": orchestrator,
-                "receipts": receipts or [],
-                "final_output": final_output or {},
-                "phase": phase,
-            },
-            max_tokens=_effective_role_max_tokens(4096),
-            max_steps=4,
-        )
+        if _use_control_plane_react():
+            return await self.run_with_react(
+                task=task,
+                context={
+                    "orchestrator_plan": orchestrator,
+                    "receipts": receipts or [],
+                    "final_output": final_output or {},
+                    "phase": phase,
+                },
+                max_tokens=_effective_role_max_tokens(4096),
+                max_steps=4,
+            )
+
+        from riskagent_backend.contracts import normalize_critic_review
+
+        self.clear_llm_interactions()
+        plan_steps = orchestrator.get("plan_steps", []) if isinstance(orchestrator, dict) else []
+        commands = orchestrator.get("commands") if isinstance(orchestrator, dict) else None
+        prompt = f"""Review the orchestrator plan directly in a single structured JSON response.
+
+Task: {json.dumps(task, ensure_ascii=False)}
+Plan steps: {json.dumps(plan_steps, ensure_ascii=False)}
+Commands: {json.dumps(commands, ensure_ascii=False)}
+
+Review checklist:
+1. Allowed target_agent for kind="delegate": ONLY "system_engineer" or "risk_analyst".
+2. Allowed tool_name for kind="tool_call": ONLY "submit_alerts", "write_alert", "get_service_metrics", "collect_metrics", "mysql_health", "chroma_health", "kafka_lag", "query_all_positions", "query_positions_by_trader", "query_positions_by_desk", "calculate_total_delta", "monitor_desk_exposure", "search_similar_alerts", "skill_view".
+3. Parameter completeness: e.g. query_positions_by_trader has trader_id; query_positions_by_desk has desk; write_alert/submit_alerts has alert/reason.
+4. HITL side-effect rules: if task has_side_effect=true or plan includes write_alert/submit_alerts, set require_human_approval=true (do NOT reject a valid plan solely because write_alert awaits HITL gating).
+
+Generate JSON with:
+- ok: boolean
+- risk_level: "LOW", "MEDIUM", or "HIGH"
+- issues: list of {{code, message, severity}}
+- require_human_approval: boolean
+- suggested_fixes: list of strings
+- evidence: object (e.g. {{"fields": ["plan_steps"]}})"""
+
+        start_time = time.time()
+        try:
+            result = await self._base_agent.ask_json(
+                user_prompt=prompt,
+                fallback={
+                    "schema_version": "critic_review.v1",
+                    "ok": True,
+                    "risk_level": "LOW",
+                    "issues": [],
+                    "require_human_approval": False,
+                    "suggested_fixes": [],
+                    "evidence": {"fields": ["plan_steps"], "reviewed_plan": True},
+                },
+                max_tokens=_effective_role_max_tokens(4096),
+                stage="single_shot_critic",
+            )
+            latency_ms = int((time.time() - start_time) * 1000)
+            output = normalize_critic_review(
+                result.output if isinstance(result.output, dict) else {}
+            )
+            usage = result.usage if isinstance(result.usage, dict) else {}
+            tokens_used = int(usage.get("total_tokens") or 0)
+            self.record_llm_interaction(
+                interaction_type="single_shot",
+                system_prompt=self._system_prompt,
+                user_prompt=prompt,
+                raw_response=json.dumps(output, ensure_ascii=False),
+                parsed_output=output,
+                latency_ms=latency_ms,
+                tokens_used=tokens_used,
+                model=self._model or "",
+                success=True,
+            )
+            return ProactiveAgentResult(
+                ok=True,
+                output=output,
+                bdi_state=self.get_bdi_state(),
+                llm_interactions=self.get_llm_interactions(),
+            )
+        except Exception as exc:
+            latency_ms = int((time.time() - start_time) * 1000)
+            self.record_llm_interaction(
+                interaction_type="single_shot",
+                system_prompt=self._system_prompt,
+                user_prompt=prompt,
+                raw_response="",
+                parsed_output={},
+                latency_ms=latency_ms,
+                model=self._model or "",
+                success=False,
+                error=str(exc),
+            )
+            return ProactiveAgentResult(
+                ok=False,
+                output={"error": str(exc)},
+                bdi_state=self.get_bdi_state(),
+                llm_interactions=self.get_llm_interactions(),
+            )
 
     def _build_execution_review(
         self,

@@ -1382,7 +1382,7 @@ class BaseProactiveAgent:
             )
             if step.observation is not None:
                 obs_wrapped = wrap_untrusted_data(
-                    step.observation, source="tool_output", max_chars=300
+                    step.observation, source="tool_output", max_chars=1500
                 )
                 line = f"{line}\n  Observation: {obs_wrapped}"
             lines.append(line)
@@ -1394,7 +1394,7 @@ class BaseProactiveAgent:
         if not context:
             return "No context"
 
-        return wrap_untrusted_data(context, source="worker_context", max_chars=1500)
+        return wrap_untrusted_data(context, source="worker_context", max_chars=3000)
 
     # ------------------------------------------------------------------ #
     # 三层 prompt 构建器集成 (可选增强)

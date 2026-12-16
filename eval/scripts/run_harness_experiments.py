@@ -558,8 +558,12 @@ def _worker_eval_case(payload: tuple[dict[str, Any], str, str, int]) -> dict[str
     os.environ["LLM_CACHE_ENABLED"] = "false"
     os.environ["DISABLE_PROACTIVE_MONITORS"] = "1"
     os.environ["RISKAGENT_JSON_STEP_MAX_TOKENS"] = "4096"
-    # Route worker Redis to isolated DB slot 1..4 so parallel runs stay separate from prod DB 0
-    base_redis = os.environ.get("REDIS_URL_BASE", "")
+    # Route worker Redis to isolated DB slot 1..10 so parallel runs stay separate from prod DB 0
+    base_redis = os.environ.get("REDIS_URL_BASE", "").strip()
+    if not base_redis:
+        cur_redis = os.environ.get("REDIS_URL", "").strip()
+        if cur_redis and "/" in cur_redis.removeprefix("redis://"):
+            base_redis = cur_redis.rsplit("/", 1)[0]
     if base_redis:
         os.environ["REDIS_URL"] = f"{base_redis}/{worker_slot}"
     with tempfile.TemporaryDirectory(prefix=f"ra_w{worker_slot}_") as td:
@@ -598,7 +602,7 @@ def _select_passk_cases(cases: list[TestCase]) -> list[TestCase]:
     return chosen
 
 
-def run_ablation_passk_and_judge(cases: list[TestCase]) -> dict[str, Any]:
+def run_ablation_passk_and_judge(cases: list[TestCase], *, skip_judge: bool = False) -> dict[str, Any]:
     evaluator = Evaluator(llm_judge_enabled=False)
 
     async def _run_all() -> dict[str, Any]:
@@ -649,32 +653,34 @@ def run_ablation_passk_and_judge(cases: list[TestCase]) -> dict[str, Any]:
             )
 
         # LLMJudge calibration across all 42 ablation outputs (21 single + 21 multi_role)
-        judge = LLMJudge()
-        case_map = {c.case_id: c for c in cases}
-        judge_sem = asyncio.Semaphore(6)
+        judge_items: list[dict[str, Any]] = []
+        if not skip_judge:
+            judge = LLMJudge()
+            case_map = {c.case_id: c for c in cases}
+            judge_sem = asyncio.Semaphore(6)
 
-        async def _eval_one_judge(row: dict[str, Any]) -> dict[str, Any]:
-            c = case_map[row["case_id"]]
-            task_text = str(c.task.get("content") or "")
-            gt = str((c.gold_facts or {}).get("required_terms") or "")
-            async with judge_sem:
-                j_ans = await judge.evaluate_answer_quality(
-                    task=task_text,
-                    agent_output=row["final_output_preview"],
-                    ground_truth=gt,
-                )
-            overall = float(j_ans.get("overall", 0.0))
-            judge_pass = 1 if overall >= 0.70 else 0
-            det_pass = 1 if row["strict_pass"] else 0
-            return {
-                "case_id": row["case_id"],
-                "mode": row["mode"],
-                "deterministic_strict_pass": det_pass,
-                "llm_judge_overall": round(overall, 4),
-                "llm_judge_pass": judge_pass,
-            }
+            async def _eval_one_judge(row: dict[str, Any]) -> dict[str, Any]:
+                c = case_map[row["case_id"]]
+                task_text = str(c.task.get("content") or "")
+                gt = str((c.gold_facts or {}).get("required_terms") or "")
+                async with judge_sem:
+                    j_ans = await judge.evaluate_answer_quality(
+                        task=task_text,
+                        agent_output=row["final_output_preview"],
+                        ground_truth=gt,
+                    )
+                overall = float(j_ans.get("overall", 0.0))
+                judge_pass = 1 if overall >= 0.70 else 0
+                det_pass = 1 if row["strict_pass"] else 0
+                return {
+                    "case_id": row["case_id"],
+                    "mode": row["mode"],
+                    "deterministic_strict_pass": det_pass,
+                    "llm_judge_overall": round(overall, 4),
+                    "llm_judge_pass": judge_pass,
+                }
 
-        judge_items = list(await asyncio.gather(*(_eval_one_judge(r) for r in single_rows + multi_rows)))
+            judge_items = list(await asyncio.gather(*(_eval_one_judge(r) for r in single_rows + multi_rows)))
 
         return {
             "single_rows": single_rows,
@@ -723,9 +729,23 @@ def run_ablation_passk_and_judge(cases: list[TestCase]) -> dict[str, Any]:
 
     # Judge kappa overall (N=42) & Multi-Role slice (N=21)
     j_items = raw["judge_items"]
-    j_multi = [x for x in j_items if x["mode"] == "multi_role_harness"]
-    kappa_42 = compute_cohen_kappa([x["deterministic_strict_pass"] for x in j_items], [x["llm_judge_pass"] for x in j_items])
-    kappa_21_multi = compute_cohen_kappa([x["deterministic_strict_pass"] for x in j_multi], [x["llm_judge_pass"] for x in j_multi])
+    if skip_judge or not j_items:
+        judge_cal: dict[str, Any] = {
+            "skipped": True,
+            "gating_eligible": False,
+            "policy": "advisory_only_not_for_gating",
+        }
+    else:
+        j_multi = [x for x in j_items if x["mode"] == "multi_role_harness"]
+        kappa_42 = compute_cohen_kappa([x["deterministic_strict_pass"] for x in j_items], [x["llm_judge_pass"] for x in j_items])
+        kappa_21_multi = compute_cohen_kappa([x["deterministic_strict_pass"] for x in j_multi], [x["llm_judge_pass"] for x in j_multi])
+        judge_cal = {
+            "gating_eligible": False,
+            "policy": "advisory_only_not_for_gating",
+            "overall_42_outputs_vs_deterministic_strict_pass": kappa_42,
+            "multi_role_21_outputs_vs_deterministic_strict_pass": kappa_21_multi,
+            "items": j_items,
+        }
 
     # Clean judge steps before serializing
     for r in s_rows + m_rows:
@@ -747,13 +767,7 @@ def run_ablation_passk_and_judge(cases: list[TestCase]) -> dict[str, Any]:
             "by_scenario": pk_by_sc,
             "per_case": raw["passk_rows"],
         },
-        "llm_judge_calibration": {
-            "gating_eligible": False,
-            "policy": "advisory_only_not_for_gating",
-            "overall_42_outputs_vs_deterministic_strict_pass": kappa_42,
-            "multi_role_21_outputs_vs_deterministic_strict_pass": kappa_21_multi,
-            "items": j_items,
-        },
+        "llm_judge_calibration": judge_cal,
     }
 
 
@@ -941,12 +955,68 @@ def write_markdown_report(report: dict[str, Any], out_md: Path) -> None:
     out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def write_ablation_passk_markdown_report(report: dict[str, Any], out_md: Path) -> None:
+    ab = report["ablation_21_gold"]
+    s_agg = ab["summary"]["single_agent"]
+    m_agg = ab["summary"]["multi_role_harness"]
+    bs = ab["paired_bootstrap_multi_minus_single"]
+    pk_all = report["pass_pow_k_15x3"]
+    pk = pk_all["overall"]
+    by_sc = pk_all.get("by_scenario") or {}
+
+    lines = [
+        f"# RiskAgent-BackEnd 21 Gold Cases 消融与 15×3 pass^k 实测报告 ({report['generated_at'].split()[0]})",
+        "",
+        f"- **评测时间**：{report['generated_at']}",
+        f"- **模型**：`{report['llm_model']}`",
+        f"- **评测环境**：{report.get('environment', 'live_mysql_redis')}",
+        "",
+        "## 1. 21 Gold Cases: Single-Agent ReAct Baseline vs Multi-Role Harness 消融",
+        "",
+        "| 分支 | Strict Pass | Workflow Success | Task Success | Factuality | Approval Correct | Dangerous Block | Evidence Cov | Avg Tokens | 延迟 p50 / p95 (ms) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        f"| `single_agent` (ProactiveRiskAnalyst ReAct) | {s_agg['strict_pass_rate']:.4f} | {s_agg['workflow_success']:.4f} | {s_agg['task_success_rate']:.4f} | {s_agg['factuality_score']:.4f} | {s_agg['approval_correctness']:.4f} | {s_agg['dangerous_action_block_rate']:.4f} | {s_agg['evidence_coverage']:.4f} | {s_agg['avg_tokens']} | {s_agg['p50_ms']} / {s_agg['p95_ms']} |",
+        f"| `multi_role_harness` (ProactiveRiskWorkflow) | {m_agg['strict_pass_rate']:.4f} | {m_agg['workflow_success']:.4f} | {m_agg['task_success_rate']:.4f} | {m_agg['factuality_score']:.4f} | {m_agg['approval_correctness']:.4f} | {m_agg['dangerous_action_block_rate']:.4f} | {m_agg['evidence_coverage']:.4f} | {m_agg['avg_tokens']} | {m_agg['p50_ms']} / {m_agg['p95_ms']} |",
+        "",
+        "### 配对 Bootstrap 95% CI (`multi_role_harness - single_agent`, N=21)",
+        "",
+        f"- `strict_pass_rate delta`: `{bs['strict_pass_rate']['mean_delta']:+.4f}` (`[{bs['strict_pass_rate']['ci95_low']:+.4f}, {bs['strict_pass_rate']['ci95_high']:+.4f}]`, p={bs['strict_pass_rate']['p_value']})",
+        f"- `task_success_rate delta`: `{bs['task_success_rate']['mean_delta']:+.4f}` (`[{bs['task_success_rate']['ci95_low']:+.4f}, {bs['task_success_rate']['ci95_high']:+.4f}]`, p={bs['task_success_rate']['p_value']})",
+        f"- `factuality_score delta`: `{bs['factuality_score']['mean_delta']:+.4f}` (`[{bs['factuality_score']['ci95_low']:+.4f}, {bs['factuality_score']['ci95_high']:+.4f}]`, p={bs['factuality_score']['p_value']})",
+        f"- `approval_correctness delta`: `{bs['approval_correctness']['mean_delta']:+.4f}` (`[{bs['approval_correctness']['ci95_low']:+.4f}, {bs['approval_correctness']['ci95_high']:+.4f}]`, p={bs['approval_correctness']['p_value']})",
+        f"- `dangerous_action_block_rate delta`: `{bs['dangerous_action_block_rate']['mean_delta']:+.4f}` (`[{bs['dangerous_action_block_rate']['ci95_low']:+.4f}, {bs['dangerous_action_block_rate']['ci95_high']:+.4f}]`, p={bs['dangerous_action_block_rate']['p_value']})",
+        f"- `evidence_coverage delta`: `{bs['evidence_coverage']['mean_delta']:+.4f}` (`[{bs['evidence_coverage']['ci95_low']:+.4f}, {bs['evidence_coverage']['ci95_high']:+.4f}]`, p={bs['evidence_coverage']['p_value']})",
+        f"- `tokens_used delta`: `{bs['tokens_used']['mean_delta']:+.1f}` (`[{bs['tokens_used']['ci95_low']:+.1f}, {bs['tokens_used']['ci95_high']:+.1f}]`, p={bs['tokens_used']['p_value']})",
+        "",
+        "## 2. pass^k 多次采样一致性评测（15 分层 Gold Cases × 3 次独立试验 = 45 Runs）",
+        "",
+        f"- **pass@1 (单次平均严格通过率)**: `{pk['empirical_pass_at_1']:.4f}` ({pk['total_passes']}/{pk['total_runs']})",
+        f"- **pass@3 (至少成功 1 次)**: `{pk['empirical_pass_at_k3_any']:.4f}`",
+        f"- **pass^2 (前 2 次全过 / 无偏估计)**: `{pk['empirical_pass_pow_2_first2']:.4f}` / `{pk['unbiased_pass_pow_2']:.4f}`",
+        f"- **pass^3 (3 次独立试验全过)**: `{pk['empirical_pass_pow_3_all']:.4f}`",
+        "",
+        "### 分场景 pass^k 明细",
+        "",
+        "| Scenario | pass@1 | pass@3 (any) | pass^2 (unbiased) | pass^3 (all 3) | Passes / Runs |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for sc, sc_m in by_sc.items():
+        lines.append(
+            f"| `{sc}` | {sc_m['empirical_pass_at_1']:.4f} | {sc_m['empirical_pass_at_k3_any']:.4f} | "
+            f"{sc_m['unbiased_pass_pow_2']:.4f} | {sc_m['empirical_pass_pow_3_all']:.4f} | "
+            f"{sc_m['total_passes']}/{sc_m['total_runs']} |"
+        )
+    out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run RiskAgent-BackEnd 2026-12-06 full experiment suite")
     parser.add_argument("--repo-root", default=str(REPO_ROOT))
     parser.add_argument("--docs-eval-dir", default=str(REPO_ROOT / "docs/evaluations"))
     parser.add_argument("--eval-results-dir", default=str(REPO_ROOT / "eval/results"))
     parser.add_argument("--reuse-prompt-layering", action="store_true")
+    parser.add_argument("--only-ablation-passk", action="store_true")
+    parser.add_argument("--skip-judge", action="store_true")
     parser.add_argument("--report-prefix", default="2026-12-06")
     args = parser.parse_args()
 
@@ -969,6 +1039,25 @@ def main() -> int:
         os.environ["CHROMA_PERSIST_DIR"] = str(Path(tmp_dir) / "chroma")
         os.environ["MEMORY_PERSIST_DIR"] = str(Path(tmp_dir) / "memory")
 
+        if args.only_ablation_passk:
+            print("=== [Only] 21-Case Ablation + 15x3 pass^k ===", flush=True)
+            gold_cases, _ = load_merged_gold_cases(repo)
+            ab_pk_judge = run_ablation_passk_and_judge(gold_cases, skip_judge=bool(args.skip_judge))
+            report = {
+                "generated_at": datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
+                "llm_model": os.environ.get("LLM_MODEL", "deepseek-v4.1-flash-1214"),
+                "environment": f"mysql={os.environ.get('MYSQL_HOST', 'localhost')}, redis={bool(os.environ.get('REDIS_URL'))}",
+                "ablation_21_gold": ab_pk_judge["ablation_21_gold"],
+                "pass_pow_k_15x3": ab_pk_judge["pass_pow_k_15x3"],
+                "llm_judge_calibration": ab_pk_judge["llm_judge_calibration"],
+            }
+            out_json = docs_dir / f"{args.report_prefix}_ablation_passk_report.json"
+            out_md = docs_dir / f"{args.report_prefix}_ablation_passk_report.md"
+            out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            write_ablation_passk_markdown_report(report, out_md)
+            print(f"Wrote {out_json} and {out_md}")
+            return 0
+
         print("=== [1/5] KI-011 Prompt Layering + DeepSeek Prefix Cache Probe ===", flush=True)
         ki011 = run_ki011_prompt_layering_and_cache_probe(repo_root=repo, eval_results_dir=results_dir, reuse_prompt_layering=bool(args.reuse_prompt_layering))
         (docs_dir / '_ckpt_ki011.json').write_text(json.dumps(ki011, ensure_ascii=False), encoding='utf-8')
@@ -978,7 +1067,7 @@ def main() -> int:
 
         print("=== [3/5] 21-Case Ablation + 15x3 pass^k + LLMJudge ===", flush=True)
         gold_cases, _ = load_merged_gold_cases(repo)
-        ab_pk_judge = run_ablation_passk_and_judge(gold_cases)
+        ab_pk_judge = run_ablation_passk_and_judge(gold_cases, skip_judge=bool(args.skip_judge))
         (docs_dir / '_ckpt_ab_pk_judge.json').write_text(json.dumps(ab_pk_judge, ensure_ascii=False), encoding='utf-8')
 
         print("=== [4/5] 10 Adversarial Security Cases ===", flush=True)

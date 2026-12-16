@@ -286,6 +286,35 @@ async def llm_usage_endpoint(request: Request) -> Response:
     return JSONResponse(summary)
 
 
+@mcp.custom_route("/api/otel/spans", methods=["GET"], include_in_schema=False)
+async def otel_spans_endpoint(request: Request) -> Response:
+    """OpenTelemetry GenAI Span 只读导出端点（OTLP/HTTP JSON 契约）."""
+    if not is_authorized(request.headers):
+        return _unauthorized_response()
+    raw_limit = request.query_params.get("limit")
+    try:
+        limit = int(raw_limit) if raw_limit is not None else 50
+    except ValueError:
+        return JSONResponse(
+            {"error": {"code": "BAD_REQUEST", "message": "limit must be integer"}},
+            status_code=400,
+        )
+    from riskagent_backend.observability.otel_genai import (
+        get_otel_genai_exporter,
+        is_otel_genai_enabled,
+        to_otlp_payload,
+    )
+
+    spans = get_otel_genai_exporter().get_recent_spans(limit=limit)
+    return JSONResponse(
+        {
+            "enabled": is_otel_genai_enabled(),
+            "count": len(spans),
+            "otlp": to_otlp_payload(spans),
+        }
+    )
+
+
 @mcp.custom_route("/api/llm/cost-model", methods=["GET"], include_in_schema=False)
 async def llm_cost_model_endpoint(request: Request) -> Response:
     """返回 LLM 成本预估表（5min / 1h / 24h / 7d 四窗口）.

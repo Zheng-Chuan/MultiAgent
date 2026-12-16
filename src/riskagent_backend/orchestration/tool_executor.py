@@ -21,6 +21,7 @@ from riskagent_backend.data_access import alerts_repository
 from riskagent_backend.data_access import positions_repository
 from riskagent_backend.governance.prompt_guard import tag_untrusted_payload
 from riskagent_backend.observability.metrics import inc_counter, observe_ms, set_gauge
+from riskagent_backend.observability.otel_genai import record_tool_span
 from riskagent_backend.orchestration.observation_tools import (
     observe_chroma_health,
     observe_kafka_lag_estimate,
@@ -637,7 +638,7 @@ def _build_receipt(
         else None
     )
     tagged_evidence = tag_untrusted_payload(dict(evidence), source_type="tool_output")
-    return {
+    receipt = {
         "schema_version": AGENT_RECEIPT_SCHEMA_VERSION,
         "run_id": cmd.get("run_id"),
         "command_id": cmd.get("command_id"),
@@ -664,6 +665,24 @@ def _build_receipt(
         "retry_budget": int(retry_budget),
         "timeout_ms": int(cmd.get("timeout_ms") or 0),
     }
+    try:
+        record_tool_span(
+            tool_name=tool_name,
+            command_id=str(cmd.get("command_id") or ""),
+            run_id=str(cmd.get("run_id") or ""),
+            target_agent=str(target_agent or ""),
+            capability=meta.capability if meta is not None else "unknown",
+            side_effect=side_effect,
+            approval_state=approval_state,
+            status=status,
+            ok=bool(ok),
+            error=error,
+            idempotent_replay=False,
+            latency_ms=float(latency_ms),
+        )
+    except Exception:
+        pass
+    return receipt
 
 
 def _execute_handler_with_timeout(
@@ -962,6 +981,23 @@ def execute_agent_command(cmd: dict[str, Any]) -> dict[str, Any]:
                 "rm_agent_command_idempotent_replay_total",
                 labels={"target_agent": str(target), "action": str(action)},
             )
+            try:
+                record_tool_span(
+                    tool_name=str(action),
+                    command_id=str(cmd.get("command_id") or ""),
+                    run_id=str(cmd.get("run_id") or ""),
+                    target_agent=str(target),
+                    capability=meta.capability,
+                    side_effect=True,
+                    approval_state=str(cached_receipt.get("approval_state") or "resumed"),
+                    status=str(cached_receipt.get("status") or "completed"),
+                    ok=bool(cached_receipt.get("ok", True)),
+                    error=cached_receipt.get("error"),
+                    idempotent_replay=True,
+                    latency_ms=0.0,
+                )
+            except Exception:
+                pass
             return cached_receipt
 
     watchdog_ok, watchdog_evidence = get_tool_call_watchdog().check_and_record(

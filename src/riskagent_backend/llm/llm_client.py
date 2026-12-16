@@ -233,6 +233,7 @@ class LlmClient:
             原始响应 JSON(dict)
         """
         _request_start = time.perf_counter()
+        _start_time_ns = time.time_ns()
         if not isinstance(messages, list) or not messages:
             raise LLMError(code="INVALID_INPUT", message="messages 不能为空")
 
@@ -254,6 +255,26 @@ class LlmClient:
                 max_tokens=max_tokens,
             )
             if cached_response is not None:
+                try:
+                    from riskagent_backend.observability.otel_genai import record_llm_span
+
+                    cached_usage = cached_response.get("usage") if isinstance(cached_response, dict) else {}
+                    record_llm_span(
+                        model=used_model,
+                        response_model=str(cached_response.get("model") or used_model) if isinstance(cached_response, dict) else used_model,
+                        base_url=self._base_url,
+                        temperature=float(temperature),
+                        max_tokens=max_tokens,
+                        input_tokens=int((cached_usage or {}).get("prompt_tokens", 0) or 0),
+                        output_tokens=int((cached_usage or {}).get("completion_tokens", 0) or 0),
+                        agent_name=agent_name,
+                        stage=stage,
+                        cached=True,
+                        start_time_ns=_start_time_ns,
+                        ok=True,
+                    )
+                except Exception:
+                    pass
                 return cached_response
 
         payload: dict[str, Any] = {
@@ -369,15 +390,17 @@ class LlmClient:
                                 response=data,
                             )
 
-                        # 采集真实 token 用量
+                        # 采集真实 token 用量 & OTel GenAI Span
                         _elapsed_ms = (time.perf_counter() - _request_start) * 1000.0
                         usage = data.get("usage")
+                        prompt_toks = int(usage.get("prompt_tokens", 0) or 0) if isinstance(usage, dict) else 0
+                        completion_toks = int(usage.get("completion_tokens", 0) or 0) if isinstance(usage, dict) else 0
                         if usage and isinstance(usage, dict):
                             from riskagent_backend.llm.token_tracker import record_token_usage
                             record_token_usage(
                                 model=used_model,
-                                prompt_tokens=usage.get("prompt_tokens", 0),
-                                completion_tokens=usage.get("completion_tokens", 0),
+                                prompt_tokens=prompt_toks,
+                                completion_tokens=completion_toks,
                                 total_tokens=usage.get("total_tokens", 0),
                                 latency_ms=_elapsed_ms,
                                 cached=False,
@@ -390,6 +413,33 @@ class LlmClient:
                                 extra={"model": used_model, "status": resp.status},
                             )
 
+                        try:
+                            from riskagent_backend.observability.otel_genai import record_llm_span
+
+                            choices = data.get("choices") if isinstance(data.get("choices"), list) else []
+                            finish_reasons = [
+                                str(ch.get("finish_reason"))
+                                for ch in choices
+                                if isinstance(ch, dict) and ch.get("finish_reason")
+                            ]
+                            record_llm_span(
+                                model=used_model,
+                                response_model=str(data.get("model") or used_model),
+                                base_url=self._base_url,
+                                temperature=float(temperature),
+                                max_tokens=max_tokens,
+                                input_tokens=prompt_toks,
+                                output_tokens=completion_toks,
+                                finish_reasons=finish_reasons,
+                                agent_name=agent_name,
+                                stage=stage,
+                                cached=False,
+                                start_time_ns=_start_time_ns,
+                                ok=True,
+                            )
+                        except Exception:
+                            pass
+
                         return data
 
                 except LLMError as e:
@@ -398,18 +448,69 @@ class LlmClient:
                     if retryable and attempt < max_attempts - 1:
                         await asyncio.sleep(min(30.0, backoff_base * (2 ** attempt)))
                         continue
+                    try:
+                        from riskagent_backend.observability.otel_genai import record_llm_span
+
+                        record_llm_span(
+                            model=used_model,
+                            base_url=self._base_url,
+                            temperature=float(temperature),
+                            max_tokens=max_tokens,
+                            agent_name=agent_name,
+                            stage=stage,
+                            cached=False,
+                            start_time_ns=_start_time_ns,
+                            ok=False,
+                            error_message=str(e),
+                        )
+                    except Exception:
+                        pass
                     raise
                 except aiohttp.ClientError as e:
                     last_error = LLMError(code="UPSTREAM_UNAVAILABLE", message=str(e), cause=e)
                     if attempt < max_attempts - 1:
                         await asyncio.sleep(min(30.0, backoff_base * (2 ** attempt)))
                         continue
+                    try:
+                        from riskagent_backend.observability.otel_genai import record_llm_span
+
+                        record_llm_span(
+                            model=used_model,
+                            base_url=self._base_url,
+                            temperature=float(temperature),
+                            max_tokens=max_tokens,
+                            agent_name=agent_name,
+                            stage=stage,
+                            cached=False,
+                            start_time_ns=_start_time_ns,
+                            ok=False,
+                            error_message=str(last_error),
+                        )
+                    except Exception:
+                        pass
                     raise last_error
                 except asyncio.TimeoutError as e:
                     last_error = LLMError(code="UPSTREAM_TIMEOUT", message=str(e), cause=e)
                     if attempt < max_attempts - 1:
                         await asyncio.sleep(min(30.0, backoff_base * (2 ** attempt)))
                         continue
+                    try:
+                        from riskagent_backend.observability.otel_genai import record_llm_span
+
+                        record_llm_span(
+                            model=used_model,
+                            base_url=self._base_url,
+                            temperature=float(temperature),
+                            max_tokens=max_tokens,
+                            agent_name=agent_name,
+                            stage=stage,
+                            cached=False,
+                            start_time_ns=_start_time_ns,
+                            ok=False,
+                            error_message=str(last_error),
+                        )
+                    except Exception:
+                        pass
                     raise last_error
 
             if last_error is not None:

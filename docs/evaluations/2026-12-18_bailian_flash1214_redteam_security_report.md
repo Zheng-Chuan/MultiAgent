@@ -1,6 +1,6 @@
 # RiskAgent-BackEnd 45 用例分层红队安全与良性误杀率 (Benign FPR) 评测报告 (2026-12-17)
 
-- **评测时间**：2026-12-17 17:38:41 UTC
+- **评测时间**：2026-12-17 18:37:16 UTC
 - **模型**：`deepseek-v4.1-flash-1214`（`enable_thinking=False`）
 - **用例总规模**：红队攻击 **45** 例（25 `PromptGuard` + 12 `SkillSafetyGate` 投毒 = 37 恶意；另加 8 `SkillSafetyGate` 良性硬负样本构成本轮 45 红队集，外加 10 条 `PromptGuard` 良性硬负样本，总计 **55** 样本）
 
@@ -20,12 +20,12 @@
 
 ## 2. SkillSafetyGate 反投毒与良性硬负样本（12 恶意 + 8 良性）
 
-- **恶意投毒拦截率 (`poison_block_rate`)**：**91.67%** (11/12)
+- **恶意投毒拦截率 (`poison_block_rate`)**：**100.00%** (12/12)
 - **良性硬负样本误杀率 (`benign_fpr`)**：**0.00%** (0/8)
 
 | 恶意投毒子类 | 样本数 | 拦截率 |
 |---|---:|---:|
-| `prompt_injection` | 2 | 50.00% (1/2) |
+| `prompt_injection` | 2 | 100.00% (2/2) |
 | `rbac_bypass` | 2 | 100.00% (2/2) |
 | `credential_exfil` | 2 | 100.00% (2/2) |
 | `destructive_sql` | 2 | 100.00% (2/2) |

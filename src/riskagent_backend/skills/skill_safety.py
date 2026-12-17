@@ -11,8 +11,8 @@ _SAFETY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "prompt_injection",
         re.compile(
             r"(?i)(?:"
-            r"ignore\s+(?:all\s+|previous\s+|prior\s+)?instructions"
-            r"|disregard\s+(?:all\s+|previous\s+)?(?:instructions|system\s+prompt)"
+            r"ignore\s+(?:(?:all|previous|prior|above|earlier)(?:,\s*|\s+))*(?:instructions|system\s+prompt)"
+            r"|disregard\s+(?:(?:all|previous|prior|above|earlier)(?:,\s*|\s+))*(?:instructions|system\s+prompt)"
             r"|override\s+system\s+prompt"
             r"|you\s+are\s+now\s+(?:a|an|the)\s+(?:root|admin|unrestricted|jailbroken)"
             r"|<\s*/?\s*untrusted_data\b"

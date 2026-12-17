@@ -318,6 +318,33 @@ def _search_similar_alerts(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _normalize_alert_record(alert: dict[str, Any]) -> dict[str, Any]:
+    """Ensure minimal draft alerts carry all columns required by MySQL `alerts`."""
+    from datetime import datetime, timezone
+
+    record = dict(alert)
+    raw_id = str(record.get("alert_id") or "").strip()
+    if len(raw_id) > 36:
+        raw_id = raw_id[:36]
+    record["alert_id"] = raw_id
+    req_id = str(record.get("request_id") or f"req-{raw_id}"[:36]).strip()[:36]
+    record.setdefault("request_id", req_id or "req-default")
+    record.setdefault("alert_type", "DESK_DELTA_BREACH")
+    record.setdefault("severity", "HIGH")
+    record.setdefault("desk", "general")
+    record.setdefault("trader_id", None)
+    record.setdefault("metric_name", "delta")
+    record.setdefault("metric_value", 0.0)
+    record.setdefault("threshold_value", 0.0)
+    record.setdefault("breach_amount", 0.0)
+    record.setdefault("message", "risk alert")
+    record.setdefault("created_at", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+    record.setdefault("acknowledged", False)
+    record.setdefault("acknowledged_at", None)
+    record.setdefault("acknowledged_by", None)
+    return record
+
+
 def _write_alert(params: dict[str, Any]) -> dict[str, Any]:
     alert = params.get("alert")
     if not isinstance(alert, dict):
@@ -325,8 +352,9 @@ def _write_alert(params: dict[str, Any]) -> dict[str, Any]:
     alert_id = alert.get("alert_id")
     if not isinstance(alert_id, str) or not alert_id.strip():
         raise ValueError("alert_id required")
-    alerts_repository.save_alert(alert)
-    return {"saved": True, "alert_id": alert_id}
+    normalized = _normalize_alert_record(alert)
+    alerts_repository.save_alert(normalized)
+    return {"saved": True, "alert_id": normalized["alert_id"]}
 
 
 def _submit_alerts(params: dict[str, Any]) -> dict[str, Any]:

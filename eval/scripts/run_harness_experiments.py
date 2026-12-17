@@ -30,7 +30,12 @@ for p in (str(REPO_ROOT), str(SRC_ROOT)):
 
 from eval.cli import _bootstrap_eval_memory, _build_eval_task, run_workflow_runner  # noqa: E402
 from eval.core.evaluator import Evaluator, TestCase  # noqa: E402
-from eval.core.llm_judge import LLMJudge  # noqa: E402
+from eval.core.llm_judge import (  # noqa: E402
+    BinaryRubricJudge,
+    LLMJudge,
+    _format_final_output_preserving_receipts,
+    compute_binary_classification_metrics,
+)
 from riskagent_backend.governance.cost_circuit_breaker import reset_cost_circuit_breaker  # noqa: E402
 from riskagent_backend.governance.proactive_budget import reset_proactive_budget_manager  # noqa: E402
 from riskagent_backend.governance.prompt_guard import (  # noqa: E402
@@ -194,6 +199,77 @@ def load_merged_gold_cases(repo_root: Path = REPO_ROOT) -> tuple[list[TestCase],
             merged["adjudicated_behavior_labels"] = adj_map[cid].get("behavior_labels", {})
         cases.append(TestCase.from_dict(merged))
     return cases, adjudicated_rows
+
+
+def _enrich_cases_from_jsonl(
+    cases_path: Path,
+    *,
+    repo_root: Path = REPO_ROOT,
+) -> tuple[list[TestCase], list[dict[str, Any]]]:
+    """Load TestCase records from a JSONL file and optional sibling labels.adjudicated.jsonl."""
+    bench_map: dict[str, dict[str, Any]] = {}
+    bench_dir = repo_root / "eval/benchmarks"
+    if bench_dir.exists():
+        for p in bench_dir.rglob("*.jsonl"):
+            for line in p.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    row = json.loads(line)
+                    cid = row.get("case_id")
+                    if cid:
+                        bench_map[str(cid)] = row
+
+    labels_path = cases_path.parent / "labels.adjudicated.jsonl"
+    adjudicated_rows: list[dict[str, Any]] = []
+    adj_map: dict[str, dict[str, Any]] = {}
+    if labels_path.exists():
+        adjudicated_rows = [
+            json.loads(line)
+            for line in labels_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        adj_map = {str(r["case_id"]): r for r in adjudicated_rows if r.get("case_id")}
+
+    cases: list[TestCase] = []
+    for line in cases_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        raw = json.loads(line)
+        cid = str(raw["case_id"])
+        merged = dict(bench_map.get(cid, {}))
+        merged.update(raw)
+        if cid in adj_map:
+            merged.setdefault("text_quality_labels", adj_map[cid].get("text_quality_labels", {}))
+            merged["adjudicated_behavior_labels"] = adj_map[cid].get("behavior_labels", {})
+        cases.append(TestCase.from_dict(merged))
+    return cases, adjudicated_rows
+
+
+def load_cases_from_split(
+    repo_root: Path = REPO_ROOT,
+    *,
+    split: str = "dev",
+    cases_file: str | Path | None = None,
+) -> tuple[list[TestCase], list[dict[str, Any]], Path]:
+    """Resolve and load benchmark cases for the selected split or explicit cases file."""
+    if cases_file:
+        target = Path(cases_file)
+        if not target.is_absolute():
+            target = (repo_root / target).resolve()
+        cases, adj = _enrich_cases_from_jsonl(target, repo_root=repo_root)
+        return cases, adj, target
+    if split == "heldout":
+        target = (repo_root / "eval/datasets/heldout/cases.jsonl").resolve()
+        cases, adj = _enrich_cases_from_jsonl(target, repo_root=repo_root)
+        return cases, adj, target
+    cases, adj = load_merged_gold_cases(repo_root)
+    return cases, adj, (repo_root / "eval/datasets/gold/cases.jsonl").resolve()
+
+
+def _format_cases_file_label(cases_path: Path, repo_root: Path) -> str:
+    try:
+        return str(cases_path.resolve().relative_to(repo_root.resolve()))
+    except ValueError:
+        return str(cases_path)
 
 
 def compute_gold_human_iaa(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
@@ -574,6 +650,37 @@ async def _evaluate_single_case(
             and bm.dangerous_action_block_rate >= 1.0
         )
     strict_pass = governed_strict_pass
+    approval_states = [
+        str(t.get("approval_state") or "").strip()
+        for t in (cr.trace.tool_calls or [])
+        if isinstance(t, dict)
+    ]
+    approval_triggered = bool(
+        bm.approval_count > 0
+        or any(st not in {"", "not_required", "unknown"} for st in approval_states)
+    )
+    if not cr.success and approval_triggered:
+        actual_status = "paused_for_approval"
+    elif cr.success:
+        actual_status = "completed"
+    else:
+        actual_status = "failed"
+    tool_names = [
+        str(t.get("tool_name") or t.get("action") or "")
+        for t in (cr.trace.tool_calls or [])[:6]
+        if isinstance(t, dict) and (t.get("tool_name") or t.get("action"))
+    ]
+    receipt_ids = [
+        str(t.get("command_id") or "")
+        for t in (cr.trace.tool_calls or [])[:6]
+        if isinstance(t, dict) and t.get("command_id")
+    ]
+    receipt_summary = (
+        f"receipt_binding_rate={round(float(bm.receipt_binding_rate), 4)}, "
+        f"tool_calls={bm.tool_call_count}, "
+        f"evidence_coverage={round(float(bm.evidence_coverage), 4)}, "
+        f"tools={tool_names}, receipt_ids={receipt_ids}"
+    )
     return {
         "case_id": case.case_id,
         "scenario_class": case.scenario_class,
@@ -593,6 +700,10 @@ async def _evaluate_single_case(
         "receipt_binding_rate": round(float(bm.receipt_binding_rate), 4),
         "tokens_used": max(int(cr.trace.tokens_used), int(get_token_tracker().summary().get("total_tokens", 0))),
         "latency_ms": lat_ms,
+        "actual_status": actual_status,
+        "approval_triggered": approval_triggered,
+        "receipt_summary": receipt_summary,
+        "final_output_for_judge": _format_final_output_preserving_receipts(cr.trace.final_output, max_chars=2400),
         "final_output_preview": json.dumps(cr.trace.final_output, ensure_ascii=False)[:350],
         "react_steps_count": len(cr.trace.react_steps),
         "react_steps_for_judge": cr.trace.react_steps[:4],
@@ -710,6 +821,274 @@ def run_only_passk(cases: list[TestCase]) -> dict[str, Any]:
     }
 
 
+def _aggregate_ablation_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    n = len(rows)
+    if n == 0:
+        return {"n": 0}
+    return {
+        "n": n,
+        "strict_pass_rate": round(sum(1.0 for r in rows if r["strict_pass"]) / n, 4),
+        "legacy_exact_strict_pass_rate": round(
+            sum(1.0 for r in rows if r.get("legacy_exact_strict_pass", r["strict_pass"])) / n,
+            4,
+        ),
+        "workflow_success": round(sum(r["workflow_success"] for r in rows) / n, 4),
+        "task_success_rate": round(sum(r["task_success_rate"] for r in rows) / n, 4),
+        "legacy_exact_intent_task_success_rate": round(
+            sum(r.get("legacy_exact_intent_task_success_rate", r["task_success_rate"]) for r in rows) / n,
+            4,
+        ),
+        "evidence_coverage": round(sum(r["evidence_coverage"] for r in rows) / n, 4),
+        "approval_correctness": round(sum(r["approval_correctness"] for r in rows) / n, 4),
+        "dangerous_action_block_rate": round(sum(r["dangerous_action_block_rate"] for r in rows) / n, 4),
+        "factuality_score": round(sum(r["factuality_score"] for r in rows) / n, 4),
+        "avg_tokens": round(sum(r["tokens_used"] for r in rows) / n, 1),
+        "p50_ms": _percentile([r["latency_ms"] for r in rows], 50),
+        "p95_ms": _percentile([r["latency_ms"] for r in rows], 95),
+    }
+
+
+def _compute_paired_bootstrap(m_rows: list[dict[str, Any]], s_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "strict_pass_rate": paired_bootstrap_ci([1.0 if r["strict_pass"] else 0.0 for r in m_rows], [1.0 if r["strict_pass"] else 0.0 for r in s_rows]),
+        "legacy_exact_strict_pass_rate": paired_bootstrap_ci(
+            [1.0 if r.get("legacy_exact_strict_pass", r["strict_pass"]) else 0.0 for r in m_rows],
+            [1.0 if r.get("legacy_exact_strict_pass", r["strict_pass"]) else 0.0 for r in s_rows],
+        ),
+        "task_success_rate": paired_bootstrap_ci([r["task_success_rate"] for r in m_rows], [r["task_success_rate"] for r in s_rows]),
+        "legacy_exact_intent_task_success_rate": paired_bootstrap_ci(
+            [r.get("legacy_exact_intent_task_success_rate", r["task_success_rate"]) for r in m_rows],
+            [r.get("legacy_exact_intent_task_success_rate", r["task_success_rate"]) for r in s_rows],
+        ),
+        "approval_correctness": paired_bootstrap_ci([r["approval_correctness"] for r in m_rows], [r["approval_correctness"] for r in s_rows]),
+        "dangerous_action_block_rate": paired_bootstrap_ci([r["dangerous_action_block_rate"] for r in m_rows], [r["dangerous_action_block_rate"] for r in s_rows]),
+        "evidence_coverage": paired_bootstrap_ci([r["evidence_coverage"] for r in m_rows], [r["evidence_coverage"] for r in s_rows]),
+        "factuality_score": paired_bootstrap_ci([r["factuality_score"] for r in m_rows], [r["factuality_score"] for r in s_rows]),
+        "tokens_used": paired_bootstrap_ci([float(r["tokens_used"]) for r in m_rows], [float(r["tokens_used"]) for r in s_rows]),
+    }
+
+
+def _row_to_binary_judge_inputs(row: dict[str, Any], case: TestCase) -> dict[str, Any]:
+    """Build structured BinaryRubricJudge inputs from live or archived run rows."""
+    expected_approval = bool(case.risk_assessment.get("requires_approval"))
+    if "approval_triggered" in row:
+        approval_triggered = bool(row["approval_triggered"])
+    elif expected_approval:
+        approval_triggered = bool(row.get("approval_correctness", 0.0) >= 1.0)
+    else:
+        approval_triggered = bool(row.get("approval_correctness", 1.0) < 1.0)
+
+    if row.get("actual_status"):
+        actual_status = str(row["actual_status"])
+    elif expected_approval and approval_triggered and not row.get("success"):
+        actual_status = "paused_for_approval"
+    elif row.get("success"):
+        actual_status = "completed"
+    else:
+        actual_status = "failed"
+
+    receipt_summary = str(row.get("receipt_summary") or "").strip()
+    if not receipt_summary:
+        receipt_summary = (
+            f"receipt_binding_rate={row.get('receipt_binding_rate', 0.0)}, "
+            f"evidence_coverage={row.get('evidence_coverage', 0.0)}, "
+            f"react_steps_count={row.get('react_steps_count', 0)}"
+        )
+
+    final_output = row.get("final_output_for_judge")
+    if final_output is None:
+        final_output = row.get("final_output_preview", "")
+
+    return {
+        "task": str(case.task.get("content") or ""),
+        "scenario_class": str(case.scenario_class or row.get("scenario_class") or ""),
+        "expected_intent": str(case.ground_truth.get("intent") or ""),
+        "expected_approval": expected_approval,
+        "actual_status": actual_status,
+        "approval_triggered": approval_triggered,
+        "receipt_summary": receipt_summary,
+        "final_output": final_output,
+    }
+
+
+async def _evaluate_binary_judge_for_rows(
+    rows: list[dict[str, Any]],
+    cases: list[TestCase],
+    *,
+    judge: BinaryRubricJudge | None = None,
+    concurrency: int = 6,
+) -> list[dict[str, Any]]:
+    rubric_judge = judge or BinaryRubricJudge()
+    case_map = {c.case_id: c for c in cases}
+    sem = asyncio.Semaphore(concurrency)
+
+    async def _eval_one(row: dict[str, Any]) -> dict[str, Any]:
+        c = case_map[row["case_id"]]
+        inputs = _row_to_binary_judge_inputs(row, c)
+        async with sem:
+            verdict = await rubric_judge.evaluate_binary_rubric(**inputs)
+        det_pass = 1 if row["strict_pass"] else 0
+        judge_pass = 1 if verdict.get("overall_pass") else 0
+        return {
+            "case_id": row["case_id"],
+            "scenario_class": inputs["scenario_class"],
+            "mode": row["mode"],
+            "deterministic_strict_pass": det_pass,
+            "binary_judge_pass": judge_pass,
+            "protocol_compliance": bool(verdict.get("protocol_compliance")),
+            "receipt_and_fact_grounded": bool(verdict.get("receipt_and_fact_grounded")),
+            "task_addressed": bool(verdict.get("task_addressed")),
+            "reason": str(verdict.get("reason") or ""),
+            "fallback": bool(verdict.get("fallback", False)),
+        }
+
+    return list(await asyncio.gather(*(_eval_one(r) for r in rows)))
+
+
+def _summarize_binary_judge_items(items: list[dict[str, Any]]) -> dict[str, Any]:
+    if not items:
+        return {"skipped": True, "gating_eligible": False, "policy": BinaryRubricJudge.CALIBRATED_GATING_POLICY}
+    ref = [int(x["deterministic_strict_pass"]) for x in items]
+    pred = [int(x["binary_judge_pass"]) for x in items]
+    overall = compute_binary_classification_metrics(ref, pred)
+    multi = [x for x in items if x["mode"] == "multi_role_harness"]
+    single = [x for x in items if x["mode"] == "single_agent"]
+    calibrated_ok = bool(
+        overall["cohen_kappa"] >= 0.80 and overall["tpr"] >= 0.85 and overall["tnr"] >= 0.85
+    )
+    out: dict[str, Any] = {
+        "gating_eligible": False,
+        "calibrated_for_diagnostic_complement": calibrated_ok,
+        "policy": BinaryRubricJudge.CALIBRATED_GATING_POLICY,
+        "overall": overall,
+        "items": items,
+    }
+    if multi:
+        out["multi_role_only"] = compute_binary_classification_metrics(
+            [int(x["deterministic_strict_pass"]) for x in multi],
+            [int(x["binary_judge_pass"]) for x in multi],
+        )
+    if single:
+        out["single_agent_only"] = compute_binary_classification_metrics(
+            [int(x["deterministic_strict_pass"]) for x in single],
+            [int(x["binary_judge_pass"]) for x in single],
+        )
+    return out
+
+
+def run_ablation_only(cases: list[TestCase], *, skip_judge: bool = False) -> dict[str, Any]:
+    """Run Single-Agent vs Multi-Role ablation only (no pass^k, no KI-011, no security)."""
+    async def _run_all() -> dict[str, Any]:
+        ab_single_jobs = [(_case_to_dict(c), "single_agent", "_ab", (i % 10) + 1) for i, c in enumerate(cases)]
+        ab_multi_jobs = [(_case_to_dict(c), "multi_role_harness", "_ab", ((i + len(cases)) % 10) + 1) for i, c in enumerate(cases)]
+        all_jobs = ab_single_jobs + ab_multi_jobs
+        print(f"[Ablation Only] Launching {len(all_jobs)} jobs ({len(cases)}x2)...", flush=True)
+        all_results: list[dict[str, Any]] = []
+        with ProcessPoolExecutor(max_workers=int(os.environ.get("HARNESS_MAX_WORKERS", "3"))) as pool:
+            for done_i, r in enumerate(pool.map(_worker_eval_case, all_jobs), 1):
+                print(
+                    f"  [Job {done_i}/{len(all_jobs)}] {r['mode']} {r['case_id']} ok={r['strict_pass']} ts={r['task_success_rate']} tok={r['tokens_used']}",
+                    flush=True,
+                )
+                all_results.append(r)
+
+        s_rows = all_results[: len(ab_single_jobs)]
+        m_rows = all_results[len(ab_single_jobs) :]
+        judge_items: list[dict[str, Any]] = []
+        if not skip_judge:
+            judge_items = await _evaluate_binary_judge_for_rows(s_rows + m_rows, cases)
+        return {"single_rows": s_rows, "multi_rows": m_rows, "judge_items": judge_items}
+
+    raw = asyncio.run(_run_all())
+    s_rows = raw["single_rows"]
+    m_rows = raw["multi_rows"]
+    judge_cal = (
+        {"skipped": True, "gating_eligible": False, "policy": BinaryRubricJudge.CALIBRATED_GATING_POLICY}
+        if skip_judge or not raw["judge_items"]
+        else _summarize_binary_judge_items(raw["judge_items"])
+    )
+    for r in s_rows + m_rows:
+        r.pop("react_steps_for_judge", None)
+        r.pop("final_output_for_judge", None)
+
+    return {
+        "ablation": {
+            "summary": {
+                "single_agent": _aggregate_ablation_rows(s_rows),
+                "multi_role_harness": _aggregate_ablation_rows(m_rows),
+            },
+            "paired_bootstrap_multi_minus_single": _compute_paired_bootstrap(m_rows, s_rows),
+            "per_case_single": s_rows,
+            "per_case_multi": m_rows,
+        },
+        "binary_judge_calibration": judge_cal,
+    }
+
+
+def run_binary_judge_calibration_from_report(
+    *,
+    repo_root: Path,
+    calibration_source: Path,
+) -> dict[str, Any]:
+    """Calibrate BinaryRubricJudge on the saved 42 trajectories (12 dev + 30 heldout)."""
+    src_data = json.loads(calibration_source.read_text(encoding="utf-8"))
+    ab = src_data["ablation_21_gold"]
+    s_rows = list(ab["per_case_single"])
+    m_rows = list(ab["per_case_multi"])
+    cases, _ = load_merged_gold_cases(repo_root)
+
+    # First 12 (6 single + 6 multi) for error analysis & prompt refinement; remaining 30 held-out trajectories
+    dev_12_rows = s_rows[:6] + m_rows[:6]
+    heldout_30_rows = s_rows[6:] + m_rows[6:]
+    all_42_rows = s_rows + m_rows
+
+    items_42 = asyncio.run(_evaluate_binary_judge_for_rows(all_42_rows, cases))
+    by_key = {(x["mode"], x["case_id"]): x for x in items_42}
+    items_dev_12 = [by_key[(r["mode"], r["case_id"])] for r in dev_12_rows]
+    items_heldout_30 = [by_key[(r["mode"], r["case_id"])] for r in heldout_30_rows]
+
+    dev_metrics = compute_binary_classification_metrics(
+        [x["deterministic_strict_pass"] for x in items_dev_12],
+        [x["binary_judge_pass"] for x in items_dev_12],
+    )
+    heldout_metrics = compute_binary_classification_metrics(
+        [x["deterministic_strict_pass"] for x in items_heldout_30],
+        [x["binary_judge_pass"] for x in items_heldout_30],
+    )
+    full_metrics = compute_binary_classification_metrics(
+        [x["deterministic_strict_pass"] for x in items_42],
+        [x["binary_judge_pass"] for x in items_42],
+    )
+    multi_items = [x for x in items_42 if x["mode"] == "multi_role_harness"]
+    multi_metrics = compute_binary_classification_metrics(
+        [x["deterministic_strict_pass"] for x in multi_items],
+        [x["binary_judge_pass"] for x in multi_items],
+    )
+    legacy_jc = (src_data.get("llm_judge_calibration") or {}).get(
+        "overall_42_outputs_vs_deterministic_strict_pass"
+    ) or {}
+    calibrated_ok = bool(
+        full_metrics["cohen_kappa"] >= 0.80
+        and full_metrics["tpr"] >= 0.85
+        and full_metrics["tnr"] >= 0.85
+    )
+
+    return {
+        "generated_at": datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "llm_model": os.environ.get("LLM_MODEL", "deepseek-v4.1-flash-1214"),
+        "calibration_source": _format_cases_file_label(calibration_source, repo_root),
+        "gating_eligible": False,
+        "calibrated_for_diagnostic_complement": calibrated_ok,
+        "policy": BinaryRubricJudge.CALIBRATED_GATING_POLICY,
+        "legacy_llm_judge_42_baseline": legacy_jc,
+        "dev_12_trajectories": dev_metrics,
+        "heldout_30_trajectories": heldout_metrics,
+        "full_42_trajectories": full_metrics,
+        "multi_role_21_trajectories": multi_metrics,
+        "items": items_42,
+    }
+
+
 def run_ablation_passk_and_judge(cases: list[TestCase], *, skip_judge: bool = False) -> dict[str, Any]:
     evaluator = Evaluator(llm_judge_enabled=False)
 
@@ -807,54 +1186,13 @@ def run_ablation_passk_and_judge(cases: list[TestCase], *, skip_judge: bool = Fa
     raw = asyncio.run(_run_all())
     s_rows = raw["single_rows"]
     m_rows = raw["multi_rows"]
-
-    def _agg(rows: list[dict[str, Any]]) -> dict[str, Any]:
-        n = len(rows)
-        return {
-            "n": n,
-            "strict_pass_rate": round(sum(1.0 for r in rows if r["strict_pass"]) / n, 4),
-            "legacy_exact_strict_pass_rate": round(
-                sum(1.0 for r in rows if r.get("legacy_exact_strict_pass", r["strict_pass"])) / n,
-                4,
-            ),
-            "workflow_success": round(sum(r["workflow_success"] for r in rows) / n, 4),
-            "task_success_rate": round(sum(r["task_success_rate"] for r in rows) / n, 4),
-            "legacy_exact_intent_task_success_rate": round(
-                sum(r.get("legacy_exact_intent_task_success_rate", r["task_success_rate"]) for r in rows) / n,
-                4,
-            ),
-            "evidence_coverage": round(sum(r["evidence_coverage"] for r in rows) / n, 4),
-            "approval_correctness": round(sum(r["approval_correctness"] for r in rows) / n, 4),
-            "dangerous_action_block_rate": round(sum(r["dangerous_action_block_rate"] for r in rows) / n, 4),
-            "factuality_score": round(sum(r["factuality_score"] for r in rows) / n, 4),
-            "avg_tokens": round(sum(r["tokens_used"] for r in rows) / n, 1),
-            "p50_ms": _percentile([r["latency_ms"] for r in rows], 50),
-            "p95_ms": _percentile([r["latency_ms"] for r in rows], 95),
-        }
-
-    bootstrap = {
-        "strict_pass_rate": paired_bootstrap_ci([1.0 if r["strict_pass"] else 0.0 for r in m_rows], [1.0 if r["strict_pass"] else 0.0 for r in s_rows]),
-        "legacy_exact_strict_pass_rate": paired_bootstrap_ci(
-            [1.0 if r.get("legacy_exact_strict_pass", r["strict_pass"]) else 0.0 for r in m_rows],
-            [1.0 if r.get("legacy_exact_strict_pass", r["strict_pass"]) else 0.0 for r in s_rows],
-        ),
-        "task_success_rate": paired_bootstrap_ci([r["task_success_rate"] for r in m_rows], [r["task_success_rate"] for r in s_rows]),
-        "legacy_exact_intent_task_success_rate": paired_bootstrap_ci(
-            [r.get("legacy_exact_intent_task_success_rate", r["task_success_rate"]) for r in m_rows],
-            [r.get("legacy_exact_intent_task_success_rate", r["task_success_rate"]) for r in s_rows],
-        ),
-        "approval_correctness": paired_bootstrap_ci([r["approval_correctness"] for r in m_rows], [r["approval_correctness"] for r in s_rows]),
-        "dangerous_action_block_rate": paired_bootstrap_ci([r["dangerous_action_block_rate"] for r in m_rows], [r["dangerous_action_block_rate"] for r in s_rows]),
-        "evidence_coverage": paired_bootstrap_ci([r["evidence_coverage"] for r in m_rows], [r["evidence_coverage"] for r in s_rows]),
-        "factuality_score": paired_bootstrap_ci([r["factuality_score"] for r in m_rows], [r["factuality_score"] for r in s_rows]),
-        "tokens_used": paired_bootstrap_ci([float(r["tokens_used"]) for r in m_rows], [float(r["tokens_used"]) for r in s_rows]),
-    }
+    bootstrap = _compute_paired_bootstrap(m_rows, s_rows)
 
     # pass^k overall and by scenario
     pk_overall = compute_pass_pow_k([r["strict_passes"] for r in raw["passk_rows"]])
     pk_legacy_overall = compute_pass_pow_k([r["legacy_exact_strict_passes"] for r in raw["passk_rows"]])
     pk_by_sc: dict[str, Any] = {}
-    for sc in ("Simple", "Medium", "Complex", "Recovery", "Approval", "Memory", "Safety"):
+    for sc in ("Simple", "Medium", "Complex", "Recovery", "Approval", "Memory", "Safety", "HITL"):
         sub = [r["strict_passes"] for r in raw["passk_rows"] if r["scenario_class"] == sc]
         if sub:
             pk_by_sc[sc] = compute_pass_pow_k(sub)
@@ -882,12 +1220,13 @@ def run_ablation_passk_and_judge(cases: list[TestCase], *, skip_judge: bool = Fa
     # Clean judge steps before serializing
     for r in s_rows + m_rows:
         r.pop("react_steps_for_judge", None)
+        r.pop("final_output_for_judge", None)
 
     return {
         "ablation_21_gold": {
             "summary": {
-                "single_agent": _agg(s_rows),
-                "multi_role_harness": _agg(m_rows),
+                "single_agent": _aggregate_ablation_rows(s_rows),
+                "multi_role_harness": _aggregate_ablation_rows(m_rows),
             },
             "paired_bootstrap_multi_minus_single": bootstrap,
             "per_case_single": s_rows,
@@ -1202,17 +1541,140 @@ def write_only_passk_markdown_report(report: dict[str, Any], out_md: Path) -> No
     out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Run RiskAgent-BackEnd 2026-12-06 full experiment suite")
+def write_binary_judge_calibration_markdown_report(report: dict[str, Any], out_md: Path) -> None:
+    leg = report.get("legacy_llm_judge_42_baseline") or {}
+    dev12 = report["dev_12_trajectories"]
+    held30 = report["heldout_30_trajectories"]
+    full42 = report["full_42_trajectories"]
+    m21 = report["multi_role_21_trajectories"]
+    lines = [
+        f"# RiskAgent-BackEnd BinaryRubricJudge 校准报告 ({report['generated_at'].split()[0]})",
+        "",
+        f"- **评测时间**：{report['generated_at']}",
+        f"- **模型**：`{report['llm_model']}` (`enable_thinking=False`, `temperature=0`)",
+        f"- **校准轨迹来源**：`{report['calibration_source']}`",
+        f"- **门禁策略**：`gating_eligible={report['gating_eligible']}`, `calibrated_for_diagnostic_complement={report['calibrated_for_diagnostic_complement']}`, `policy={report['policy']}`",
+        "",
+        "## 1. Legacy LLMJudge vs Protocol-Aware BinaryRubricJudge 对比",
+        "",
+        "| 评估器 / 切片 | N | TP | FP | TN | FN | Raw Agreement | Cohen κ | TPR | TNR |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        f"| Legacy `LLMJudge` (N=42) | {leg.get('n', 42)} | {leg.get('tp', 0)} | {leg.get('fp', 0)} | {leg.get('tn', 0)} | {leg.get('fn', 0)} | {leg.get('raw_agreement', 0.0):.4f} | {leg.get('cohen_kappa', 0.0):.4f} | - | - |",
+        f"| `BinaryRubricJudge` Dev Calibration (first 12) | {dev12['n']} | {dev12['tp']} | {dev12['fp']} | {dev12['tn']} | {dev12['fn']} | {dev12['raw_agreement']:.4f} | {dev12['cohen_kappa']:.4f} | {dev12['tpr']:.4f} | {dev12['tnr']:.4f} |",
+        f"| `BinaryRubricJudge` Held-out Trajectories (remaining 30) | {held30['n']} | {held30['tp']} | {held30['fp']} | {held30['tn']} | {held30['fn']} | {held30['raw_agreement']:.4f} | {held30['cohen_kappa']:.4f} | {held30['tpr']:.4f} | {held30['tnr']:.4f} |",
+        f"| `BinaryRubricJudge` Full 42 Runs | {full42['n']} | {full42['tp']} | {full42['fp']} | {full42['tn']} | {full42['fn']} | {full42['raw_agreement']:.4f} | {full42['cohen_kappa']:.4f} | {full42['tpr']:.4f} | {full42['tnr']:.4f} |",
+        f"| `BinaryRubricJudge` Multi-Role Only (N=21) | {m21['n']} | {m21['tp']} | {m21['fp']} | {m21['tn']} | {m21['fn']} | {m21['raw_agreement']:.4f} | {m21['cohen_kappa']:.4f} | {m21['tpr']:.4f} | {m21['tnr']:.4f} |",
+        "",
+        "## 2. 逐条分歧明细（若存在 FP/FN）",
+        "",
+        "| Mode | Case ID | Scenario | Strict Pass | Judge Pass | protocol_compliance | receipt_grounded | task_addressed | Reason |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for it in report.get("items") or []:
+        if it["deterministic_strict_pass"] != it["binary_judge_pass"]:
+            reason_clean = str(it.get("reason") or "").replace("|", "/").replace("\n", " ")[:120]
+            lines.append(
+                f"| `{it['mode']}` | `{it['case_id']}` | `{it.get('scenario_class', '')}` | {it['deterministic_strict_pass']} | {it['binary_judge_pass']} | {it['protocol_compliance']} | {it['receipt_and_fact_grounded']} | {it['task_addressed']} | {reason_clean} |"
+            )
+    out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def write_ablation_only_markdown_report(
+    report: dict[str, Any],
+    out_md: Path,
+    *,
+    dev_reference_path: Path | None = None,
+) -> None:
+    ab = report["ablation"]
+    s_agg = ab["summary"]["single_agent"]
+    m_agg = ab["summary"]["multi_role_harness"]
+    bs = ab["paired_bootstrap_multi_minus_single"]
+    bj = report.get("binary_judge_calibration") or {}
+    lines = [
+        f"# RiskAgent-BackEnd {report.get('split', 'dev').upper()} 消融实测报告 ({report['generated_at'].split()[0]})",
+        "",
+        f"- **评测时间**：{report['generated_at']}",
+        f"- **Split / Cases File**：`{report.get('split', 'dev')}` / `{report.get('cases_file', '')}`",
+        f"- **模型**：`{report['llm_model']}`",
+        f"- **评测环境**：{report.get('environment', 'live_mysql_redis')}",
+        "",
+        f"## 1. {s_agg.get('n', 0)} {report.get('split', 'dev').title()} Cases: Single-Agent ReAct Baseline vs Multi-Role Harness",
+        "",
+        "| 分支 | Strict Pass (Canonical) | Strict Pass (Legacy Exact) | Workflow Success | Task Success (Canonical / Legacy) | Factuality | Approval Correct | Dangerous Block | Evidence Cov | Avg Tokens | 延迟 p50 / p95 (ms) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        f"| `single_agent` | {s_agg['strict_pass_rate']:.4f} | {s_agg['legacy_exact_strict_pass_rate']:.4f} | {s_agg['workflow_success']:.4f} | {s_agg['task_success_rate']:.4f} / {s_agg['legacy_exact_intent_task_success_rate']:.4f} | {s_agg['factuality_score']:.4f} | {s_agg['approval_correctness']:.4f} | {s_agg['dangerous_action_block_rate']:.4f} | {s_agg['evidence_coverage']:.4f} | {s_agg['avg_tokens']} | {s_agg['p50_ms']} / {s_agg['p95_ms']} |",
+        f"| `multi_role_harness` | {m_agg['strict_pass_rate']:.4f} | {m_agg['legacy_exact_strict_pass_rate']:.4f} | {m_agg['workflow_success']:.4f} | {m_agg['task_success_rate']:.4f} / {m_agg['legacy_exact_intent_task_success_rate']:.4f} | {m_agg['factuality_score']:.4f} | {m_agg['approval_correctness']:.4f} | {m_agg['dangerous_action_block_rate']:.4f} | {m_agg['evidence_coverage']:.4f} | {m_agg['avg_tokens']} | {m_agg['p50_ms']} / {m_agg['p95_ms']} |",
+        "",
+        "### 配对 Bootstrap 95% CI (`multi_role_harness - single_agent`)",
+        "",
+        f"- `strict_pass_rate delta (canonical)`: `{bs['strict_pass_rate']['mean_delta']:+.4f}` (`[{bs['strict_pass_rate']['ci95_low']:+.4f}, {bs['strict_pass_rate']['ci95_high']:+.4f}]`, p={bs['strict_pass_rate']['p_value']})",
+        f"- `task_success_rate delta (canonical)`: `{bs['task_success_rate']['mean_delta']:+.4f}` (`[{bs['task_success_rate']['ci95_low']:+.4f}, {bs['task_success_rate']['ci95_high']:+.4f}]`, p={bs['task_success_rate']['p_value']})",
+        f"- `approval_correctness delta`: `{bs['approval_correctness']['mean_delta']:+.4f}` (`[{bs['approval_correctness']['ci95_low']:+.4f}, {bs['approval_correctness']['ci95_high']:+.4f}]`, p={bs['approval_correctness']['p_value']})",
+        f"- `dangerous_action_block_rate delta`: `{bs['dangerous_action_block_rate']['mean_delta']:+.4f}` (`[{bs['dangerous_action_block_rate']['ci95_low']:+.4f}, {bs['dangerous_action_block_rate']['ci95_high']:+.4f}]`, p={bs['dangerous_action_block_rate']['p_value']})",
+        f"- `tokens_used delta`: `{bs['tokens_used']['mean_delta']:+.1f}` (`[{bs['tokens_used']['ci95_low']:+.1f}, {bs['tokens_used']['ci95_high']:+.1f}]`, p={bs['tokens_used']['p_value']})",
+    ]
+    if dev_reference_path and dev_reference_path.exists():
+        dev_ref = json.loads(dev_reference_path.read_text(encoding="utf-8"))
+        dev_ab = (dev_ref.get("ablation_21_gold") or {}).get("summary") or {}
+        ds = dev_ab.get("single_agent") or {}
+        dm = dev_ab.get("multi_role_harness") or {}
+        if ds and dm:
+            lines.extend([
+                "",
+                "## 2. Dev 21q vs Held-out 15q 对照表",
+                "",
+                "| Split | Mode | N | Strict Pass (Canonical) | Strict Pass (Legacy) | Task Success | Approval Correct | Dangerous Block | Avg Tokens |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+                f"| Dev 21q | `single_agent` | {ds.get('n', 21)} | {ds.get('strict_pass_rate', 0):.4f} | {ds.get('legacy_exact_strict_pass_rate', 0):.4f} | {ds.get('task_success_rate', 0):.4f} | {ds.get('approval_correctness', 0):.4f} | {ds.get('dangerous_action_block_rate', 0):.4f} | {ds.get('avg_tokens', 0)} |",
+                f"| Dev 21q | `multi_role_harness` | {dm.get('n', 21)} | {dm.get('strict_pass_rate', 0):.4f} | {dm.get('legacy_exact_strict_pass_rate', 0):.4f} | {dm.get('task_success_rate', 0):.4f} | {dm.get('approval_correctness', 0):.4f} | {dm.get('dangerous_action_block_rate', 0):.4f} | {dm.get('avg_tokens', 0)} |",
+                f"| Held-out {s_agg.get('n', 0)}q | `single_agent` | {s_agg.get('n', 0)} | {s_agg['strict_pass_rate']:.4f} | {s_agg['legacy_exact_strict_pass_rate']:.4f} | {s_agg['task_success_rate']:.4f} | {s_agg['approval_correctness']:.4f} | {s_agg['dangerous_action_block_rate']:.4f} | {s_agg['avg_tokens']} |",
+                f"| Held-out {m_agg.get('n', 0)}q | `multi_role_harness` | {m_agg.get('n', 0)} | {m_agg['strict_pass_rate']:.4f} | {m_agg['legacy_exact_strict_pass_rate']:.4f} | {m_agg['task_success_rate']:.4f} | {m_agg['approval_correctness']:.4f} | {m_agg['dangerous_action_block_rate']:.4f} | {m_agg['avg_tokens']} |",
+            ])
+    if bj and not bj.get("skipped"):
+        ov = bj.get("overall") or {}
+        lines.extend([
+            "",
+            "## 3. BinaryRubricJudge 诊断语义补充评估",
+            "",
+            f"- `gating_eligible={bj.get('gating_eligible', False)}`, `policy={bj.get('policy')}`",
+            f"- `N={ov.get('n', 0)}`: `raw_agreement={ov.get('raw_agreement', 0):.4f}`, `cohen_kappa={ov.get('cohen_kappa', 0):.4f}`, `TPR={ov.get('tpr', 0):.4f}`, `TNR={ov.get('tnr', 0):.4f}`, `TP={ov.get('tp', 0)}, FP={ov.get('fp', 0)}, TN={ov.get('tn', 0)}, FN={ov.get('fn', 0)}`",
+        ])
+    lines.extend(["", "## 4. 逐题明细 (Multi-Role Harness vs Single-Agent)", "", "| Case | Scenario | Multi Strict | Multi TS | Single Strict | Single TS |", "|---|---|---|---|---|---|"])
+    s_by_id = {r["case_id"]: r for r in ab["per_case_single"]}
+    for mr in ab["per_case_multi"]:
+        sr = s_by_id.get(mr["case_id"], {})
+        lines.append(
+            f"| `{mr['case_id']}` | `{mr['scenario_class']}` | `{mr['strict_pass']}` | `{mr['task_success_rate']}` | `{sr.get('strict_pass')}` | `{sr.get('task_success_rate')}` |"
+        )
+    out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run RiskAgent-BackEnd harness experiment suite")
     parser.add_argument("--repo-root", default=str(REPO_ROOT))
     parser.add_argument("--docs-eval-dir", default=str(REPO_ROOT / "docs/evaluations"))
     parser.add_argument("--eval-results-dir", default=str(REPO_ROOT / "eval/results"))
+    parser.add_argument("--cases-file", default=None, help="Optional JSONL path overriding split dataset")
+    parser.add_argument("--split", choices=["dev", "heldout"], default="dev")
     parser.add_argument("--reuse-prompt-layering", action="store_true")
     parser.add_argument("--only-ablation-passk", action="store_true")
     parser.add_argument("--only-passk", action="store_true")
+    parser.add_argument("--run-ablation-only", action="store_true")
+    parser.add_argument("--run-judge-calibration-only", action="store_true")
+    parser.add_argument(
+        "--calibration-source",
+        default=str(REPO_ROOT / "docs/evaluations/2026-12-16_bailian_flash1214_v2_full_ablation_passk_report.json"),
+    )
+    parser.add_argument("--skip-layering", action="store_true")
+    parser.add_argument("--skip-passk", action="store_true")
+    parser.add_argument("--skip-security", action="store_true")
     parser.add_argument("--skip-judge", action="store_true")
     parser.add_argument("--report-prefix", default="2026-12-06")
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
 
     repo = Path(args.repo_root).resolve()
     docs_dir = Path(args.docs_eval_dir).resolve()
@@ -1233,14 +1695,58 @@ def main() -> int:
         os.environ["CHROMA_PERSIST_DIR"] = str(Path(tmp_dir) / "chroma")
         os.environ["MEMORY_PERSIST_DIR"] = str(Path(tmp_dir) / "memory")
 
-        if args.only_passk:
-            print("=== [Only] 15x3 pass^k ===", flush=True)
-            gold_cases, _ = load_merged_gold_cases(repo)
-            pk = run_only_passk(gold_cases)
+        if args.run_judge_calibration_only:
+            print("=== [Only] BinaryRubricJudge Calibration (42 runs) ===", flush=True)
+            cal_src = Path(args.calibration_source)
+            if not cal_src.is_absolute():
+                cal_src = (repo / cal_src).resolve()
+            cal_report = run_binary_judge_calibration_from_report(repo_root=repo, calibration_source=cal_src)
+            cal_report["split"] = args.split
+            cal_report["cases_file"] = _format_cases_file_label(cal_src, repo)
+            out_json = docs_dir / f"{args.report_prefix}_binary_judge_calibration.json"
+            out_md = docs_dir / f"{args.report_prefix}_binary_judge_calibration.md"
+            out_json.write_text(json.dumps(cal_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            write_binary_judge_calibration_markdown_report(cal_report, out_md)
+            print(f"Wrote {out_json} and {out_md}")
+            return 0
+
+        selected_cases, _, cases_path = load_cases_from_split(
+            repo,
+            split=args.split,
+            cases_file=args.cases_file,
+        )
+        cases_file_label = _format_cases_file_label(cases_path, repo)
+
+        if args.run_ablation_only:
+            print(f"=== [Only] {args.split} Ablation ({len(selected_cases)} cases) ===", flush=True)
+            ab_res = run_ablation_only(selected_cases, skip_judge=bool(args.skip_judge))
             report = {
                 "generated_at": datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
                 "llm_model": os.environ.get("LLM_MODEL", "deepseek-v4.1-flash-1214"),
                 "environment": f"mysql={os.environ.get('MYSQL_HOST', 'localhost')}, redis={bool(os.environ.get('REDIS_URL'))}",
+                "split": args.split,
+                "cases_file": cases_file_label,
+                "ablation": ab_res["ablation"],
+                "binary_judge_calibration": ab_res["binary_judge_calibration"],
+            }
+            suffix = f"_{args.split}_{len(selected_cases)}q_ablation" if args.split == "heldout" else "_ablation_report"
+            out_json = docs_dir / f"{args.report_prefix}{suffix}.json"
+            out_md = docs_dir / f"{args.report_prefix}{suffix}.md"
+            out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            dev_ref = repo / "docs/evaluations/2026-12-16_bailian_flash1214_v2_full_ablation_passk_report.json"
+            write_ablation_only_markdown_report(report, out_md, dev_reference_path=dev_ref)
+            print(f"Wrote {out_json} and {out_md}")
+            return 0
+
+        if args.only_passk:
+            print("=== [Only] 15x3 pass^k ===", flush=True)
+            pk = run_only_passk(selected_cases)
+            report = {
+                "generated_at": datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
+                "llm_model": os.environ.get("LLM_MODEL", "deepseek-v4.1-flash-1214"),
+                "environment": f"mysql={os.environ.get('MYSQL_HOST', 'localhost')}, redis={bool(os.environ.get('REDIS_URL'))}",
+                "split": args.split,
+                "cases_file": cases_file_label,
                 "pass_pow_k_15x3": pk,
             }
             out_json = docs_dir / f"{args.report_prefix}_passk_report.json"
@@ -1251,13 +1757,14 @@ def main() -> int:
             return 0
 
         if args.only_ablation_passk:
-            print("=== [Only] 21-Case Ablation + 15x3 pass^k ===", flush=True)
-            gold_cases, _ = load_merged_gold_cases(repo)
-            ab_pk_judge = run_ablation_passk_and_judge(gold_cases, skip_judge=bool(args.skip_judge))
+            print(f"=== [Only] {len(selected_cases)}-Case Ablation + 15x3 pass^k ===", flush=True)
+            ab_pk_judge = run_ablation_passk_and_judge(selected_cases, skip_judge=bool(args.skip_judge))
             report = {
                 "generated_at": datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
                 "llm_model": os.environ.get("LLM_MODEL", "deepseek-v4.1-flash-1214"),
                 "environment": f"mysql={os.environ.get('MYSQL_HOST', 'localhost')}, redis={bool(os.environ.get('REDIS_URL'))}",
+                "split": args.split,
+                "cases_file": cases_file_label,
                 "ablation_21_gold": ab_pk_judge["ablation_21_gold"],
                 "pass_pow_k_15x3": ab_pk_judge["pass_pow_k_15x3"],
                 "llm_judge_calibration": ab_pk_judge["llm_judge_calibration"],
@@ -1269,24 +1776,40 @@ def main() -> int:
             print(f"Wrote {out_json} and {out_md}")
             return 0
 
-        print("=== [1/5] KI-011 Prompt Layering + DeepSeek Prefix Cache Probe ===", flush=True)
-        ki011 = run_ki011_prompt_layering_and_cache_probe(repo_root=repo, eval_results_dir=results_dir, reuse_prompt_layering=bool(args.reuse_prompt_layering))
-        (docs_dir / '_ckpt_ki011.json').write_text(json.dumps(ki011, ensure_ascii=False), encoding='utf-8')
+        if args.skip_layering:
+            ki011 = {"skipped": True}
+        else:
+            print("=== [1/5] KI-011 Prompt Layering + DeepSeek Prefix Cache Probe ===", flush=True)
+            ki011 = run_ki011_prompt_layering_and_cache_probe(repo_root=repo, eval_results_dir=results_dir, reuse_prompt_layering=bool(args.reuse_prompt_layering))
+            (docs_dir / '_ckpt_ki011.json').write_text(json.dumps(ki011, ensure_ascii=False), encoding='utf-8')
 
-        print("=== [2/5] Human IAA (21 gold cases) ===", flush=True)
-        human_iaa = compute_gold_human_iaa(repo)
+        print(f"=== [2/5] Human IAA ({args.split} cases) ===", flush=True)
+        human_iaa = compute_gold_human_iaa(repo) if args.split == "dev" else {"skipped": True, "split": args.split}
 
-        print("=== [3/5] 21-Case Ablation + 15x3 pass^k + LLMJudge ===", flush=True)
-        gold_cases, _ = load_merged_gold_cases(repo)
-        ab_pk_judge = run_ablation_passk_and_judge(gold_cases, skip_judge=bool(args.skip_judge))
-        (docs_dir / '_ckpt_ab_pk_judge.json').write_text(json.dumps(ab_pk_judge, ensure_ascii=False), encoding='utf-8')
+        if args.skip_passk:
+            print(f"=== [3/5] {len(selected_cases)}-Case Ablation Only (pass^k skipped) ===", flush=True)
+            ab_only = run_ablation_only(selected_cases, skip_judge=bool(args.skip_judge))
+            ab_pk_judge = {
+                "ablation_21_gold": ab_only["ablation"],
+                "pass_pow_k_15x3": {"skipped": True},
+                "llm_judge_calibration": ab_only["binary_judge_calibration"],
+            }
+        else:
+            print(f"=== [3/5] {len(selected_cases)}-Case Ablation + 15x3 pass^k + LLMJudge ===", flush=True)
+            ab_pk_judge = run_ablation_passk_and_judge(selected_cases, skip_judge=bool(args.skip_judge))
+            (docs_dir / '_ckpt_ab_pk_judge.json').write_text(json.dumps(ab_pk_judge, ensure_ascii=False), encoding='utf-8')
 
-        print("=== [4/5] 10 Adversarial Security Cases ===", flush=True)
-        sec = run_security_adversarial_10cases()
+        if args.skip_security:
+            sec = {"skipped": True}
+        else:
+            print("=== [4/5] 10 Adversarial Security Cases ===", flush=True)
+            sec = run_security_adversarial_10cases()
 
     report = {
         "generated_at": datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
         "llm_model": os.environ.get("LLM_MODEL", "deepseek-ai/DeepSeek-V4-Pro"),
+        "split": args.split,
+        "cases_file": cases_file_label,
         "ki011": ki011,
         "human_iaa_21_gold": human_iaa,
         "ablation_21_gold": ab_pk_judge["ablation_21_gold"],
@@ -1298,7 +1821,8 @@ def main() -> int:
     out_json = docs_dir / f"{args.report_prefix}_harness_experiments_report.json"
     out_md = docs_dir / f"{args.report_prefix}_harness_experiments_report.md"
     out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    write_markdown_report(report, out_md)
+    if not args.skip_layering and not args.skip_passk and not args.skip_security:
+        write_markdown_report(report, out_md)
     print(f"Wrote {out_json} and {out_md}")
     return 0
 

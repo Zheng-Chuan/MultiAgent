@@ -128,6 +128,7 @@ async def test_control_plane_roles_use_single_shot_by_default(monkeypatch: pytes
         orchestrator=o_res.output,
         phase="plan_review",
     )
+    assert '"get_recent_alerts"' in critic_agent._base_agent.ask_json.await_args.kwargs["user_prompt"]
     assert c_plan.ok is True
     assert c_plan.output["ok"] is True
     assert critic_react_spy.await_count == 0

@@ -1,6 +1,7 @@
 """P3 Redis 感知数据源验收测试 (Checkpoint 16.2.2)."""
 
 import sys
+from unittest.mock import patch
 import os
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -80,16 +81,35 @@ def test_redis_info_comparison():
     print("P3 验收测试: 感知快照与 redis-cli INFO 一致性")
     print("=" * 60)
 
+    import redis
+    ds = RedisDataSource()
+    client = ds._get_client()
+    assert client is not None
     try:
-        import redis
-        client = redis.Redis(host="localhost", port=6379, socket_timeout=5)
-        redis_info = client.info()
-    except Exception:
+        client.ping()
+    except redis.exceptions.ConnectionError:
+        if os.getenv("CI"):
+            raise
         print("[SKIP] Redis 不可用，跳过一致性对比")
         return
 
-    ds = RedisDataSource()
-    signals = ds.collect()
+    # 记录 collect 实际读取的快照，避免连接池回收导致两次 INFO 不一致。
+    redis_info = {}
+    live_info = client.info
+
+    def capture_info():
+        snapshot = live_info()
+        redis_info.update(snapshot)
+        return snapshot
+
+    try:
+        with patch.object(client, "info", side_effect=capture_info) as info_call:
+            signals = ds.collect()
+            info_call.assert_called_once_with()
+    finally:
+        client.close()
+    assert {"connection_status", "memory_usage_percent", "keyspace_hit_rate",
+            "connected_clients"} <= {signal.metric for signal in signals}
 
     # 检查 connection_status
     status_signal = next((s for s in signals if s.metric == "connection_status"), None)
@@ -105,7 +125,8 @@ def test_redis_info_comparison():
         if maxm > 0:
             expected = round((used / maxm) * 100, 2)
         else:
-            expected = 0.0
+            total_memory = redis_info.get("total_system_memory", 0)
+            expected = round(redis_info.get("used_memory_rss", 0) / total_memory * 100, 2) if total_memory else 0.0
         assert abs(mem_signal.value - expected) < 1.0, (
             f"内存使用率偏差过大: perceived={mem_signal.value}, expected={expected}"
         )
@@ -127,7 +148,7 @@ def test_redis_info_comparison():
     clients_signal = next((s for s in signals if s.metric == "connected_clients"), None)
     if clients_signal:
         expected_clients = redis_info.get("connected_clients", 0)
-        assert clients_signal.value >= 1 and abs(clients_signal.value - expected_clients) <= 2, (
+        assert clients_signal.value >= 1 and clients_signal.value == expected_clients, (
             f"连接客户端数偏差过大: perceived={clients_signal.value}, expected={expected_clients}"
         )
         print(f"[PASS] 连接客户端数一致: {clients_signal.value}")

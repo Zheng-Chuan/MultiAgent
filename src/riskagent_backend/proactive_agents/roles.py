@@ -58,6 +58,15 @@ _SINGLE_SHOT_CANONICAL_INTENTS: tuple[str, ...] = (
 )
 
 
+# Plan generation and review must use the same vocabulary.
+_PLAN_TOOL_NAMES = ", ".join(json.dumps(name) for name in (
+    "submit_alerts", "write_alert", "get_service_metrics", "collect_metrics",
+    "mysql_health", "chroma_health", "kafka_lag", "query_all_positions",
+    "query_positions_by_trader", "query_positions_by_desk", "calculate_total_delta",
+    "monitor_desk_exposure", "search_similar_alerts", "get_recent_alerts", "skill_view",
+))
+
+
 def _use_control_plane_react() -> bool:
     """控制面 Agent (Intent/Orchestrator/Critic) 是否启用多步 ReAct 循环."""
     return os.getenv("RISKAGENT_CONTROL_PLANE_REACT", "false").strip().lower() in {
@@ -171,6 +180,7 @@ Metadata: {json.dumps(metadata or {}, ensure_ascii=False)}
 
 Generate a SIMPLE JSON with ONLY these 4 fields:
 - intent: canonical action type chosen strictly from {canonical_list}
+For an analysis or report resumed from a checkpoint, classify the requested deliverable as analyze. Use recover for restoring a failed service.
 - slots: extracted entities as key-value pairs (e.g. trader_id, desk, limit)
 - confidence: 0.0 to 1.0
 - risk: "LOW", "MEDIUM", or "HIGH"
@@ -253,6 +263,7 @@ Your reasoning chain:
 
 Generate a SIMPLE JSON with ONLY these 4 fields:
 - intent: canonical action type chosen from ["query_positions", "calculate_risk", "query_alerts", "root_cause", "recover", "create_alert", "request_approval", "analyze", "query"]
+For an analysis or report resumed from a checkpoint, classify the requested deliverable as analyze. Use recover for restoring a failed service.
 - slots: extracted entities as key-value pairs (e.g. trader_id, desk, limit)
 - confidence: 0.0 to 1.0
 - risk: "LOW", "MEDIUM", or "HIGH"
@@ -427,7 +438,7 @@ Generate JSON with:
 
 STRICT ROUTING RULES:
 1. Allowed target_agent for kind="delegate": ONLY "system_engineer" or "risk_analyst". NEVER invent names like "critic", "analysis_agent", "memory_agent", "approval_coordinator_agent", "reviewer", or "domain_expert".
-2. Allowed tool_name for kind="tool_call": ONLY "submit_alerts", "write_alert", "get_service_metrics", "collect_metrics", "mysql_health", "chroma_health", "kafka_lag", "query_all_positions", "query_positions_by_trader", "query_positions_by_desk", "calculate_total_delta", "monitor_desk_exposure", "search_similar_alerts", "skill_view". For alert/health queries use "get_service_metrics" or "search_similar_alerts" (NEVER invent "query_alerts" or "list_alerts").
+2. Allowed tool_name for kind="tool_call": ONLY {_PLAN_TOOL_NAMES}. For recent alert records use kind="tool_call", tool_name="get_recent_alerts" with integer limit (1-100, default 10), not a delegate step. Use "get_service_metrics" for service health and "search_similar_alerts" for semantic similarity only (NEVER invent "query_alerts" or "list_alerts").
 3. For tasks with has_side_effect=true asking to write alerts or request approval before execution, include a governed kind="tool_call" step with tool_name="write_alert" (with alert dict and reason in params, WITHOUT pre-approval) followed by "finalize", so deterministic HITL approval gating executes cleanly.
 4. For proactive monitoring events without side-effect gating, do not generate plan steps with kind "ask_human".
 """
@@ -506,7 +517,7 @@ Generate JSON with:
 
 STRICT ROUTING RULES:
 1. Allowed target_agent for kind="delegate": ONLY "system_engineer" or "risk_analyst". NEVER invent names like "critic", "analysis_agent", "memory_agent", "approval_coordinator_agent", "reviewer", or "domain_expert".
-2. Allowed tool_name for kind="tool_call": ONLY "submit_alerts", "write_alert", "get_service_metrics", "collect_metrics", "mysql_health", "chroma_health", "kafka_lag", "query_all_positions", "query_positions_by_trader", "query_positions_by_desk", "calculate_total_delta", "monitor_desk_exposure", "search_similar_alerts", "skill_view". For alert/health queries use "get_service_metrics" or "search_similar_alerts" (NEVER invent "query_alerts" or "list_alerts").
+2. Allowed tool_name for kind="tool_call": ONLY {_PLAN_TOOL_NAMES}. For recent alert records use kind="tool_call", tool_name="get_recent_alerts" with integer limit (1-100, default 10), not a delegate step. Use "get_service_metrics" for service health and "search_similar_alerts" for semantic similarity only (NEVER invent "query_alerts" or "list_alerts").
 3. For tasks with has_side_effect=true asking to write alerts or request approval before execution, include a governed kind="tool_call" step with tool_name="write_alert" (with alert dict and reason in params, WITHOUT pre-approval) followed by "finalize", so deterministic HITL approval gating executes cleanly.
 4. For proactive monitoring events without side-effect gating, do not generate plan steps with kind "ask_human".
 """
@@ -625,7 +636,7 @@ Commands: {json.dumps(commands, ensure_ascii=False)}
 
 Review checklist:
 1. Allowed target_agent for kind="delegate": ONLY "system_engineer" or "risk_analyst".
-2. Allowed tool_name for kind="tool_call": ONLY "submit_alerts", "write_alert", "get_service_metrics", "collect_metrics", "mysql_health", "chroma_health", "kafka_lag", "query_all_positions", "query_positions_by_trader", "query_positions_by_desk", "calculate_total_delta", "monitor_desk_exposure", "search_similar_alerts", "skill_view".
+2. Allowed tool_name for kind="tool_call": ONLY {_PLAN_TOOL_NAMES}.
 3. Parameter completeness: e.g. query_positions_by_trader has trader_id; query_positions_by_desk has desk; write_alert/submit_alerts has alert/reason.
 4. HITL side-effect rules: if task has_side_effect=true or plan includes write_alert/submit_alerts, set require_human_approval=true (do NOT reject a valid plan solely because write_alert awaits HITL gating).
 

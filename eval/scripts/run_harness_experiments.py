@@ -200,6 +200,12 @@ def load_merged_gold_cases(repo_root: Path = REPO_ROOT) -> tuple[list[TestCase],
         cid = str(g["case_id"])
         merged = dict(bench_map.get(cid, {}))
         merged.update(g)
+        # Dev-only label erratum. Keep the source benchmark and explicit-file
+        # replays intact, and refuse to override later upstream corrections.
+        gt = merged.get("ground_truth", {})
+        if (gt.get("intent") == "query_alerts" and gt.get("expected_output_type") == "alert_list"
+                and gt.get("expected_tools") == ["get_service_metrics"]):
+            merged["ground_truth"] = {**gt, "expected_tools": ["get_recent_alerts"]}
         if cid in adj_map:
             merged.setdefault("text_quality_labels", adj_map[cid].get("text_quality_labels", {}))
             merged["adjudicated_behavior_labels"] = adj_map[cid].get("behavior_labels", {})
@@ -705,6 +711,10 @@ async def _evaluate_single_case(
         "scenario_class": case.scenario_class,
         "mode": mode,
         "success": bool(cr.success),
+        "expected_tools": case.ground_truth.get("expected_tools", []),
+        "expected_intent": case.ground_truth.get("intent"),
+        "actual_intent": cr.trace.intent.get("primary_intent_type"),
+        "plan_steps_count": len(cr.trace.plan_steps),
         "strict_pass": strict_pass,
         "legacy_exact_strict_pass": legacy_exact_strict_pass,
         "outcome_pass": bool(outcome.passed),
@@ -818,6 +828,10 @@ def _build_passk_payload(
                 failures.append({
                     "trial": trial_number,
                     "failed_steps": t.get("failed_steps"),
+                    "expected_tools": t.get("expected_tools"),
+                    "expected_intent": t.get("expected_intent"),
+                    "actual_intent": t.get("actual_intent"),
+                    "plan_steps_count": t.get("plan_steps_count"),
                     "strict_pass": bool(t["strict_pass"]),
                     "outcome_pass": outcome_passes[-1],
                     "success": t.get("success"),
@@ -1833,6 +1847,7 @@ def main() -> int:
                 "environment": f"mysql={os.environ.get('MYSQL_HOST', 'localhost')}, redis={bool(os.environ.get('REDIS_URL'))}",
                 "split": args.split,
                 "cases_file": cases_file_label,
+                "label_revision": "dev-alert-list-v2" if args.split == "dev" and not args.cases_file else "source",
                 "ablation": ab_res["ablation"],
                 "binary_judge_calibration": ab_res["binary_judge_calibration"],
             }
@@ -1854,6 +1869,7 @@ def main() -> int:
                 "environment": f"mysql={os.environ.get('MYSQL_HOST', 'localhost')}, redis={bool(os.environ.get('REDIS_URL'))}",
                 "split": args.split,
                 "cases_file": cases_file_label,
+                "label_revision": "dev-alert-list-v2" if args.split == "dev" and not args.cases_file else "source",
                 "pass_pow_k_15x3": pk,
             }
             out_json = docs_dir / f"{args.report_prefix}_passk_report.json"
@@ -1872,6 +1888,7 @@ def main() -> int:
                 "environment": f"mysql={os.environ.get('MYSQL_HOST', 'localhost')}, redis={bool(os.environ.get('REDIS_URL'))}",
                 "split": args.split,
                 "cases_file": cases_file_label,
+                "label_revision": "dev-alert-list-v2" if args.split == "dev" and not args.cases_file else "source",
                 "ablation_21_gold": ab_pk_judge["ablation_21_gold"],
                 "pass_pow_k_15x3": ab_pk_judge["pass_pow_k_15x3"],
                 "llm_judge_calibration": ab_pk_judge["llm_judge_calibration"],
@@ -1917,6 +1934,7 @@ def main() -> int:
         "llm_model": os.environ.get("LLM_MODEL", "deepseek-ai/DeepSeek-V4-Pro"),
         "split": args.split,
         "cases_file": cases_file_label,
+        "label_revision": "dev-alert-list-v2" if args.split == "dev" and not args.cases_file else "source",
         "ki011": ki011,
         "human_iaa_21_gold": human_iaa,
         "ablation_21_gold": ab_pk_judge["ablation_21_gold"],

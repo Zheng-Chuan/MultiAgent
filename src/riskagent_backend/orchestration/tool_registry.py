@@ -122,6 +122,15 @@ _TOOL_REGISTRY: dict[str, ToolMeta] = {
         default_timeout_ms=1500,
         allowed_targets=("risk_analyst",),
     ),
+    "get_recent_alerts": ToolMeta(
+        action="get_recent_alerts",
+        capability="read_only",
+        owner="risk_analyst",
+        description="list recent alert records newest first, limit 1-100",
+        risk_level="low",
+        default_timeout_ms=1500,
+        allowed_targets=("risk_analyst",),
+    ),
     "search_similar_alerts": ToolMeta(
         action="search_similar_alerts",
         capability="read_only",

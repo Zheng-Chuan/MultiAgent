@@ -541,6 +541,10 @@ def test_run_only_passk_outcome_assertion_and_split_factuality(monkeypatch, tmp_
     by_id = {r["case_id"]: r for r in pk["per_case"]}
     assert by_id["memory_003"]["strict_passes"] == [False, False, False]
     assert by_id["memory_003"]["outcome_passes"] == [True, True, True]
+    failures = by_id["memory_003"]["failed_trials"]
+    assert [f["trial"] for f in failures] == [1, 2, 3]
+    assert all(not f["strict_pass"] and f["outcome_pass"] for f in failures)
+    assert sum(len(row["failed_trials"]) for row in pk["per_case"]) == 3
     assert by_id["memory_003"]["query_answer_factuality"] == 1.0
     assert by_id["memory_003"]["hitl_block_protocol_completeness"] is None
 

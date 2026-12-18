@@ -25,6 +25,7 @@ def register_tools(mcp: FastMCP) -> None:
     mcp.tool()(monitor_desk_exposure)
     mcp.tool()(submit_alerts)
     mcp.tool()(get_service_metrics)
+    mcp.tool()(get_recent_alerts)
     mcp.tool()(search_similar_alerts)
 
 
@@ -186,6 +187,11 @@ def submit_alerts(
         },
         ctx=ctx,
     )
+
+
+async def get_recent_alerts(limit: int = 10, ctx: Context = None) -> dict[str, Any]:
+    """Return recent alert summaries, newest first (limit 1 to 100)."""
+    return await _execute_mcp_tool_async(action="get_recent_alerts", params={"limit": limit}, ctx=ctx)
 
 
 async def get_service_metrics(ctx: Context = None) -> dict[str, Any]:

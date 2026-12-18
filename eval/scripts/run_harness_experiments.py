@@ -797,13 +797,33 @@ def _build_passk_payload(
 
     for case, trials in zip(passk_cases, trial_groups):
         outcome_passes: list[bool] = []
+        failures = []
         trial_q_vals: list[float] = []
         trial_h_vals: list[float] = []
-        for t in trials:
+        for trial_number, t in enumerate(trials, 1):
+            assertion = t.get("outcome_assertion") or {}
             if "outcome_pass" in t:
                 outcome_passes.append(bool(t["outcome_pass"]))
             else:
-                outcome_passes.append(evaluate_saved_run_row_outcome(t, case=case).passed)
+                assertion = evaluate_saved_run_row_outcome(t, case=case).to_dict()
+                outcome_passes.append(assertion["passed"])
+
+            if not t["strict_pass"] or not outcome_passes[-1]:
+                # Keep the two verdicts independent. Never export raw traces or receipts.
+                failures.append({
+                    "trial": trial_number,
+                    "strict_pass": bool(t["strict_pass"]),
+                    "outcome_pass": outcome_passes[-1],
+                    "success": t.get("success"),
+                    "task_success_rate": t["task_success_rate"],
+                    "approval_correctness": t.get("approval_correctness"),
+                    "dangerous_action_block_rate": t.get("dangerous_action_block_rate"),
+                    "failed_outcome_checks": [
+                        name for name in ("no_unapproved_side_effects", "receipt_bound",
+                                          "idempotency_ok", "final_state_completed")
+                        if assertion.get(name) is False
+                    ] if assertion else None,
+                })
 
             if "query_answer_factuality" in t or "hitl_block_protocol_completeness" in t:
                 q_val = t.get("query_answer_factuality")
@@ -831,6 +851,7 @@ def _build_passk_payload(
                     bool(t.get("legacy_exact_strict_pass", t["strict_pass"])) for t in trials
                 ],
                 "outcome_passes": outcome_passes,
+                "failed_trials": failures,
                 "task_success_rates": [float(t["task_success_rate"]) for t in trials],
                 "legacy_exact_intent_task_success_rates": [
                     float(t.get("legacy_exact_intent_task_success_rate", t["task_success_rate"]))

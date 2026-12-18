@@ -299,6 +299,19 @@ def _monitor_desk_exposure(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _get_recent_alerts(params: dict[str, Any]) -> dict[str, Any]:
+    limit = params.get("limit", 10)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("limit must be an integer from 1 to 100")
+    rows = alerts_repository.get_recent_alerts(limit=limit)
+    fields = ("alert_id", "alert_type", "severity", "desk", "acknowledged")
+    alerts = [
+        {**{key: row.get(key) for key in fields}, "created_at": str(row["created_at"])}
+        for row in rows
+    ]
+    return {"alerts": alerts, "count": len(alerts), "limit": limit}
+
+
 def _search_similar_alerts(params: dict[str, Any]) -> dict[str, Any]:
     from riskagent_backend.knowledge.chroma_store import ChromaVectorStore
 
@@ -383,6 +396,7 @@ _ANALYST_ALLOWLIST.update(
         "query_positions_by_trader": _wrap("query_positions_by_trader", _query_positions_by_trader),
         "calculate_total_delta": _wrap("calculate_total_delta", _calculate_total_delta),
         "monitor_desk_exposure": _wrap("monitor_desk_exposure", _monitor_desk_exposure),
+        "get_recent_alerts": _wrap("get_recent_alerts", _get_recent_alerts),
         "search_similar_alerts": _wrap("search_similar_alerts", _search_similar_alerts),
         "query_positions_by_desk": _wrap("query_positions_by_desk", _query_positions_by_desk),
     }

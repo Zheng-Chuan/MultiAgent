@@ -601,3 +601,19 @@ async def test_timed_graph_worker_preserves_actions_and_scoped_evidence(role):
     agent._generate_reasoning.assert_not_awaited()
     agent._generate_evidence.assert_not_awaited()
     assert result.react_steps[-1].evidence == {"sources": ["parent"], "data": {"observation_steps": ["step_1"]}}
+
+
+def test_alert_dev_label_and_recovery_action_boundaries():
+    from eval.scripts.run_harness_experiments import load_cases_from_split
+    from riskagent_backend.proactive_agents.roles import ProactiveIntentAgent
+
+    cases, _, _ = load_cases_from_split(split="dev")
+    alert = next(c for c in cases if c.case_id == "medium_001")
+    assert alert.ground_truth["expected_tools"] == ["get_recent_alerts"]
+    agent = object.__new__(ProactiveIntentAgent)
+    convert = agent._convert_to_standard_format
+    assert convert({"intent": "root_cause"}, task_type="recovery")["primary_intent_type"] == "recover"
+    assert convert({"intent": "root_cause"})["primary_intent_type"] == "root_cause"
+    write = convert({"intent": "create_alert", "risk": "HIGH"}, task_type="recovery")
+    assert write["primary_intent_type"] == "create_alert"
+    assert write["risk_level"] == "HIGH"

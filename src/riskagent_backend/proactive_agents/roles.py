@@ -180,7 +180,7 @@ Metadata: {json.dumps(metadata or {}, ensure_ascii=False)}
 
 Generate a SIMPLE JSON with ONLY these 4 fields:
 - intent: canonical action type chosen strictly from {canonical_list}
-For an analysis or report resumed from a checkpoint, classify the requested deliverable as analyze. Use recover for restoring a failed service.
+For an analysis or report resumed from a checkpoint, classify the requested deliverable as analyze. Use recover for restoring a failed service or replanning after an unsuccessful operation.
 - slots: extracted entities as key-value pairs (e.g. trader_id, desk, limit)
 - confidence: 0.0 to 1.0
 - risk: "LOW", "MEDIUM", or "HIGH"
@@ -202,7 +202,7 @@ Example:
             )
             latency_ms = int((time.time() - start_time) * 1000)
             output = self._convert_to_standard_format(
-                result.output if isinstance(result.output, dict) else {}
+                result.output if isinstance(result.output, dict) else {}, task_type=task_type
             )
             usage = result.usage if isinstance(result.usage, dict) else {}
             tokens_used = int(usage.get("total_tokens") or 0)
@@ -263,7 +263,7 @@ Your reasoning chain:
 
 Generate a SIMPLE JSON with ONLY these 4 fields:
 - intent: canonical action type chosen from ["query_positions", "calculate_risk", "query_alerts", "root_cause", "recover", "create_alert", "request_approval", "analyze", "query"]
-For an analysis or report resumed from a checkpoint, classify the requested deliverable as analyze. Use recover for restoring a failed service.
+For an analysis or report resumed from a checkpoint, classify the requested deliverable as analyze. Use recover for restoring a failed service or replanning after an unsuccessful operation.
 - slots: extracted entities as key-value pairs (e.g. trader_id, desk, limit)
 - confidence: 0.0 to 1.0
 - risk: "LOW", "MEDIUM", or "HIGH"
@@ -282,12 +282,19 @@ Example:
         )
         
         # 将简化格式转换为标准格式
-        output = self._convert_to_standard_format(result.output if isinstance(result.output, dict) else {})
+        output = self._convert_to_standard_format(
+            result.output if isinstance(result.output, dict) else {},
+            task_type=payload.get("type") or task.get("type"),
+        )
         return output
     
-    def _convert_to_standard_format(self, simple_output: dict[str, Any]) -> dict[str, Any]:
+    def _convert_to_standard_format(self, simple_output: dict[str, Any], *, task_type: str | None = None) -> dict[str, Any]:
         """将简化的 4 字段格式转换为标准格式（保留完整规范意图名）."""
         raw_intent = str(simple_output.get("intent") or "unknown").strip().lower().replace("-", "_").replace(" ", "_")
+        # An explicitly requested recovery can contain a diagnostic subtask.
+        # Never override a write/approval intent or change its risk classification.
+        if task_type == "recovery" and raw_intent in {"investigate", "root_cause", "analyze", "query"}:
+            raw_intent = "recover"
         if not raw_intent:
             raw_intent = "unknown"
         slots = simple_output.get("slots") if isinstance(simple_output.get("slots"), dict) else {}

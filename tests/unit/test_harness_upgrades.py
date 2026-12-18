@@ -577,3 +577,27 @@ async def test_ki003_ki004_remediation_governance_and_skill_persistence(
     assert fail_result.success is False
     assert fail_result.skill_created is False
     assert rem_fail.get_stats()["total_successful"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["risk_analyst", "system_engineer"])
+async def test_timed_graph_worker_preserves_actions_and_scoped_evidence(role):
+    from riskagent_backend.proactive_agents.base import BaseProactiveAgent
+
+    agent = BaseProactiveAgent(name=role, system_prompt="test", enable_background_monitor=False)
+    agent._generate_thought = AsyncMock(return_value="inspect")
+    agent._generate_reasoning = AsyncMock()
+    agent._generate_evidence = AsyncMock()
+    agent._decide_action = AsyncMock(side_effect=[("llm_call", {}), ("finalize", {})])
+    agent._execute_action = AsyncMock(return_value={"status": "completed"})
+    agent._generate_final_answer = AsyncMock(return_value={"summary": "done"})
+    result = await agent.run_with_react(
+        task={"task_id": "bounded"},
+        context={"task_graph_node": {"reason": "check"}, "worker_budget": {"timeout_s": 1},
+                 "parent_step_ids": ["parent"], "upstream_outputs": {"parent": {}, "other": {}}},
+    )
+    assert result.ok and len(result.react_steps) == 2
+    assert agent._execute_action.await_count == 2
+    agent._generate_reasoning.assert_not_awaited()
+    agent._generate_evidence.assert_not_awaited()
+    assert result.react_steps[-1].evidence == {"sources": ["parent"], "data": {"observation_steps": ["step_1"]}}

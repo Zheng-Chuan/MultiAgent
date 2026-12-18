@@ -728,6 +728,11 @@ async def _evaluate_single_case(
         "receipt_summary": receipt_summary,
         "final_output_for_judge": _format_final_output_preserving_receipts(cr.trace.final_output, max_chars=2400),
         "final_output_preview": json.dumps(cr.trace.final_output, ensure_ascii=False)[:350],
+        "failed_steps": [
+            {k: step.get(k) for k in ("step_id", "kind", "target_agent", "latency_ms", "failure_classification")}
+            for step in cr.trace.react_steps
+            if isinstance(step, dict) and step.get("status") == "failed"
+        ],
         "react_steps_count": len(cr.trace.react_steps),
         "react_steps_for_judge": cr.trace.react_steps[:4],
     }
@@ -812,6 +817,7 @@ def _build_passk_payload(
                 # Keep the two verdicts independent. Never export raw traces or receipts.
                 failures.append({
                     "trial": trial_number,
+                    "failed_steps": t.get("failed_steps"),
                     "strict_pass": bool(t["strict_pass"]),
                     "outcome_pass": outcome_passes[-1],
                     "success": t.get("success"),

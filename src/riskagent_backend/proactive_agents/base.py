@@ -893,9 +893,18 @@ class BaseProactiveAgent:
 
                 thought = await self._generate_thought(task, react_steps, context)
 
-                reasoning = await self._generate_reasoning(task, react_steps, thought, context)
-
-                evidence = await self._generate_evidence(task, react_steps, thought, reasoning, context)
+                # Timed graph workers use actual parent/observation references. Avoid two
+                # serial annotation calls before each action under the outer node deadline.
+                if (budget_timeout_s is not None and self._name in {"risk_analyst", "system_engineer"}
+                        and isinstance(ctx.get("task_graph_node"), dict)):
+                    parents = ctx.get("upstream_outputs") or {}
+                    sources = [key for key in ctx.get("parent_step_ids", []) if key in parents]
+                    observations = [s.step_id for s in react_steps if s.observation]
+                    evidence = {"sources": sources, "data": {"observation_steps": observations}}
+                    reasoning = str(ctx["task_graph_node"].get("reason") or "")
+                else:
+                    reasoning = await self._generate_reasoning(task, react_steps, thought, context)
+                    evidence = await self._generate_evidence(task, react_steps, thought, reasoning, context)
 
                 action_type, action = await self._decide_action(task, react_steps, thought, context)
 

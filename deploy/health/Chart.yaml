@@ -1,0 +1,4 @@
+apiVersion: v2
+name: riskagent-health
+description: Isolated Traefik HTTP liveness route for the risk-agent namespace
+version: 0.1.0

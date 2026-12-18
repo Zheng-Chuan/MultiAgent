@@ -69,3 +69,19 @@ curl -sf http://localhost:8000/health
 ### `volc-ecs` k3s 镜像交付说明
 
 `ghcr.io` 在 ECS 节点直接拉取较慢（实测约 17.9 KB/s），实际更新通常在 ECS 本机构建 `linux/amd64` 镜像后导入 `k3s containerd`（配合 `values-k3s.yaml` 的 `IfNotPresent`），对外流量经 Traefik Ingress（限流 + BasicAuth）与前端 `RiskAgent-FrontEnd` Nginx Bearer 代理转发至 `mcp-server:8000`。
+
+### k3s 公网存活检查
+
+当前端入口使用 Traefik BasicAuth 时，公网 GET /health 可能收到 401。先在集群内检查 mcp-server:8000/health。确认 Traefik 已启用 Kubernetes CRD、web 入口和 traefik.io/v1alpha1，并检查现有入口优先级。独立安装以下 Chart，仅为指定主机的 HTTP GET /health 增加限流路由。该探针只表示进程存活。
+
+```bash
+# 从仓库根目录执行，PUBLIC_HOST 为公网域名或 IPv4，不含协议和端口
+: "${PUBLIC_HOST:?set PUBLIC_HOST}"
+kubectl -n risk-agent get svc mcp-server
+kubectl -n risk-agent get ingress,ingressroute
+helm upgrade --install risk-health deploy/health -n risk-agent \
+  --set-string host="$PUBLIC_HOST" --atomic --wait
+curl -i "http://$PUBLIC_HOST/health"
+```
+
+期望 HTTP 200 且响应为 `{"status":"ok"}`。核对原有前端认证仍然生效。此 Chart 不修改前端、业务鉴权、后端镜像或 PVC。首次安装后如需撤回，执行 `helm uninstall risk-health -n risk-agent`。

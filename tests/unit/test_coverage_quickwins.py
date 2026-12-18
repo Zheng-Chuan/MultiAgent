@@ -481,6 +481,7 @@ def test_mcp_tool_registration_and_error_mapping() -> None:
         "monitor_desk_exposure",
         "submit_alerts",
         "get_service_metrics",
+        "get_recent_alerts",
         "search_similar_alerts",
     ]
 
@@ -560,6 +561,7 @@ async def test_mcp_public_wrappers_forward_params(monkeypatch: pytest.MonkeyPatc
     assert (await mcp_tools.monitor_desk_exposure("desk-2", abs_delta_limit=9.9))["params"]["abs_delta_limit"] == 9.9
     assert mcp_tools.submit_alerts([{"alert_id": "a1"}], approval={"approved": True})["params"]["approval"] == {"approved": True}
     assert (await mcp_tools.get_service_metrics())["action"] == "get_service_metrics"
+    assert (await mcp_tools.get_recent_alerts(limit=7))["params"] == {"limit": 7}
     assert [item["action"] for item in calls] == [
         "search_similar_alerts",
         "query_all_positions",
@@ -569,6 +571,7 @@ async def test_mcp_public_wrappers_forward_params(monkeypatch: pytest.MonkeyPatc
         "monitor_desk_exposure",
         "submit_alerts",
         "get_service_metrics",
+        "get_recent_alerts",
     ]
 
 

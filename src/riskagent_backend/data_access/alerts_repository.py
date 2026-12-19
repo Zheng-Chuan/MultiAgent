@@ -6,9 +6,13 @@ Week4: 可观测与告警闭环
 """
 
 from typing import List, Dict, Any, Optional
+from datetime import datetime
+from decimal import Decimal
+
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from riskagent_backend.data_access.mysql_engine import get_engine
-from riskagent_backend.data_access.errors import map_mysql_error
+from riskagent_backend.data_access.errors import DataAccessError, map_mysql_error
 
 
 def save_alert(alert: Dict[str, Any]) -> None:
@@ -40,6 +44,32 @@ def save_alert(alert: Dict[str, Any]) -> None:
             conn.execute(sql, alert)
     except Exception as e:
         raise map_mysql_error(e, operation="save_alert") from e
+
+
+def save_alert_once(alert: Dict[str, Any], *, generated_time: bool) -> bool:
+    """Return True only for a duplicate matching the persisted business record."""
+    try:
+        save_alert(alert)
+    except DataAccessError as exc:
+        cause = exc.cause
+        if not isinstance(cause, IntegrityError) or cause.orig.args[:1] != (1062,):
+            raise
+        saved = get_alert_by_id(alert["alert_id"])
+        if not saved:
+            raise
+        for key, value in alert.items():
+            if key == "created_at" and generated_time:
+                continue
+            if key not in saved:
+                raise ValueError("alert_payload_conflict") from exc
+            if key in {"metric_value", "threshold_value", "breach_amount"}:
+                value = Decimal(str(value))
+            if key in {"created_at", "acknowledged_at"} and isinstance(value, str):
+                value = datetime.fromisoformat(value)
+            if saved[key] != value:
+                raise ValueError("alert_payload_conflict") from exc
+        return True
+    return False
 
 
 def save_alerts_batch(alerts: List[Dict[str, Any]]) -> None:

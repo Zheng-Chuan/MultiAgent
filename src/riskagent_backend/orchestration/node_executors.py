@@ -28,6 +28,15 @@ from riskagent_backend.utils.ids import new_command_id, new_run_id
 DelegateHandler = Callable[..., Awaitable[ProactiveAgentResult]]
 
 
+def receipt_status(receipt: dict[str, Any]) -> str:
+    """Describe the observed business action, including nonexecuted approvals."""
+    if receipt.get("status") == "blocked":
+        if receipt.get("error") == "approval_required" or receipt.get("approval_state") == "pending":
+            return "paused_for_approval"
+        return "blocked"
+    return "completed" if receipt.get("ok") is True and receipt.get("status") == "completed" else "failed"
+
+
 class WorkerContext(dict):
     """Scoped context passed to delegated worker agents (only direct parent outputs + budget)."""
 
@@ -364,7 +373,7 @@ class NodeExecutor:
             return {"status": "failed", "error": "invalid_tool_receipt", "failure_classification": "runtime", "command_id": command_id, "tool_name": tool_name, "receipt": {"schema_version": receipt.get("schema_version"), "run_id": receipt.get("run_id"), "command_id": receipt.get("command_id"), "tool_name": tool_name, "status": "failed", "ok": False, "latency_ms": float(receipt.get("latency_ms") or 0.0), "error": "invalid_tool_receipt", "inputs": params, "outputs": None, "output": None, "evidence": {"receipt_errors": receipt_errors}, "artifacts": [], "target_agent": target_agent, "side_effect": bool(meta.capability == "side_effect"), "approval_state": "unknown", "approval_trace": {"required": bool(meta.capability == "side_effect"), "current_state": "unknown", "history": []}, "failure_classification": "runtime", "retry_count": 0, "retry_budget": int(retry_budget), "timeout_ms": int(timeout_ms)}}
         receipt_command_id = str(receipt.get("command_id")) if isinstance(receipt.get("command_id"), str) and receipt.get("command_id") else command_id
         output_payload = tag_untrusted_payload(
-            {"tool_name": tool_name, "command_id": receipt_command_id, "summary": f"tool {tool_name} completed cmd:{receipt_command_id}", "receipt_command_ids": [receipt_command_id], "result": receipt.get("outputs"), "approval_state": receipt.get("approval_state"), "approval_trace": receipt.get("approval_trace")},
+            {"tool_name": tool_name, "command_id": receipt_command_id, "receipt_status": receipt_status(receipt), "summary": f"tool {tool_name} {receipt_status(receipt)} cmd:{receipt_command_id}", "receipt_command_ids": [receipt_command_id], "result": receipt.get("outputs"), "approval_state": receipt.get("approval_state"), "approval_trace": receipt.get("approval_trace")},
             source_type="tool_output",
         )
         error = receipt.get("error")
@@ -525,7 +534,9 @@ class NodeExecutor:
             payload = task.get("payload") if isinstance(task.get("payload"), dict) else {}
             default_summary = payload.get("content") if isinstance(payload.get("content"), str) else "\u4efb\u52a1\u5df2\u6267\u884c"
             sections.append(default_summary)
-        return {"summary": "\n".join(sections), "sources": sources, "receipt_command_ids": receipt_command_ids, "finalize_reason": node.get("reason"), "task_graph_completed": True}
+        complete = all(p.get("receipt_status", "completed") == "completed"
+                       for p in node_outputs.values() if isinstance(p, dict))
+        return {"summary": "\n".join(sections), "sources": sources, "receipt_command_ids": receipt_command_ids, "finalize_reason": node.get("reason"), "task_graph_completed": complete}
 
     def _classify_receipt_error(self, receipt: dict[str, Any]) -> str:
         classification = receipt.get("failure_classification")

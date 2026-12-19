@@ -32,7 +32,8 @@ from riskagent_backend.orchestration.tool_registry import SideEffectPolicy, Tool
 from riskagent_backend.orchestration.watchdog import get_tool_call_watchdog
 from riskagent_backend.services import alert_rules_service
 from riskagent_backend.services.breach_service import build_abs_delta_breaches
-from riskagent_backend.services.exposure_service import compute_exposure
+from riskagent_backend.services.exposure_compute import to_float
+from riskagent_backend.services.exposure_service import complete_sum, exposure_report
 from riskagent_backend.tools.skill_view_tool import skill_view_handler
 from riskagent_backend.tools.tool_helpers import (
     normalize_as_of,
@@ -192,11 +193,12 @@ def _query_positions_by_desk(params: dict[str, Any]) -> dict[str, Any]:
         offset=int(offset),
     )
     normalized_positions = normalize_positions(positions)
-    total_delta = sum(float(pos.get("delta") or 0.0) for pos in normalized_positions)
+    total_delta = complete_sum([pos["delta"] for pos in normalized_positions])
     return {
         "desk": desk,
         "position_count": len(normalized_positions),
-        "total_delta": float(total_delta),
+        "total_delta": total_delta,
+        "delta_scope": "raw_page_sum_no_fx_conversion",
         "positions": normalized_positions,
     }
 
@@ -227,30 +229,33 @@ def _query_positions_by_trader(params: dict[str, Any]) -> dict[str, Any]:
         offset=offset,
     )
     normalized_positions = normalize_positions(positions)
-    total_delta = sum(float(pos.get("delta") or 0.0) for pos in normalized_positions)
+    total_delta = complete_sum([pos["delta"] for pos in normalized_positions])
     return {
         "trader_id": trader_id.strip(),
         "position_count": len(normalized_positions),
-        "total_delta": float(total_delta),
+        "total_delta": total_delta,
+        "delta_scope": "raw_page_sum_no_fx_conversion",
         "positions": normalized_positions,
         "message": f"未找到交易员 {trader_id.strip()} 的头寸记录." if not normalized_positions else None,
     }
 
 
 def _calculate_total_delta(_: dict[str, Any]) -> dict[str, Any]:
-    total_delta = positions_repository.fetch_total_delta()
-    desk_deltas = positions_repository.fetch_desk_delta_summary()
-    normalized_desks = [
-        {
-            "desk": desk.get("desk"),
-            "desk_delta": float(desk.get("desk_delta") or 0.0),
-            "position_count": int(desk.get("position_count") or 0),
-        }
-        for desk in desk_deltas
-    ]
+    rows = positions_repository.fetch_desk_delta_summary()
+    desks = [{
+        "desk": r["desk"], "position_count": int(r["position_count"]),
+        "delta_count": int(r["delta_count"]),
+        "desk_delta": float(r["desk_delta"]) if r["desk_delta"] is not None else None,
+        "factor_count": int(r["factor_count"]),
+        "factor": [r["security_id"], r["currency"]] if r["factor_count"] == 1 else None,
+    } for r in rows]
+    total = complete_sum([d["desk_delta"] for d in desks]) if desks else None
     return {
-        "total_delta": float(total_delta),
-        "by_desk": normalized_desks,
+        "total_delta": total, "by_desk": desks,
+        "observed_at_utc": str(rows[0]["observed_at"]) if rows else None,
+        "unit": "raw_position_delta_no_fx_conversion",
+        "status": "diagnostic_only" if total is not None else "unavailable",
+        "limit_eligible": False,
     }
 
 
@@ -264,38 +269,32 @@ def _monitor_desk_exposure(params: dict[str, Any]) -> dict[str, Any]:
     snapshot = (
         params.get("market_snapshot")
         if isinstance(params.get("market_snapshot"), dict)
-        else {"as_of": as_of, "prices": {}, "fx_rates": {"USD": 1.0}}
+        else {}
     )
-    abs_delta_limit = float(params.get("abs_delta_limit") or 1000000.0)
+    abs_delta_limit = to_float(params.get("abs_delta_limit", 1000000.0))
+    if abs_delta_limit is None or abs_delta_limit < 0:
+        raise ValueError("abs_delta_limit must be finite and nonnegative")
     positions = positions_repository.fetch_positions_by_desk_for_monitoring(desk)
-    total_delta, total_pv_usd, by_currency = compute_exposure(positions, snapshot)
-    breaches = build_abs_delta_breaches(total_delta=total_delta, abs_delta_limit=abs_delta_limit)
-    abs_delta = abs(total_delta)
-    request_id = params.get("request_id") if isinstance(params.get("request_id"), str) else ""
-    alert_records = alert_rules_service.evaluate_desk_delta_breach(
-        desk=desk,
-        abs_delta=abs_delta,
-        threshold=abs_delta_limit,
-        request_id=request_id,
-    )
-    formatted_alerts = alert_rules_service.format_alerts_for_response(alert_records)
+    report = exposure_report(positions, snapshot, as_of=as_of)
+    total_delta = report["total_delta"]
+    factors = {(p.get("security_id"), p.get("currency")) for p in positions}
+    eligible = bool(positions) and len(factors) == 1 and total_delta is not None and report["pv_usd"] is not None
+    breaches, alerts = None, []
+    if eligible:
+        breaches = build_abs_delta_breaches(total_delta=total_delta, abs_delta_limit=abs_delta_limit)
+        alerts = alert_rules_service.evaluate_desk_delta_breach(
+            desk=desk, abs_delta=abs(total_delta), threshold=abs_delta_limit,
+            request_id=params.get("request_id") or "",
+        )
     return {
-        "as_of": as_of,
-        "desk": desk,
-        "exposure": {
-            "pv_usd": float(total_pv_usd),
-            "total_delta": float(total_delta),
-            "total_vega": 0.0,
-            "by_currency": by_currency,
-            "position_count": len(positions),
-        },
-        "limits": {"abs_delta_limit": float(abs_delta_limit)},
+        "as_of": as_of, "desk": desk, "exposure": report,
+        "limits": {"abs_delta_limit": abs_delta_limit,
+                   "status": "evaluated" if eligible else "indeterminate",
+                   "factor_count": len(factors)},
         "breaches": breaches,
-        "alerts": formatted_alerts,
-        "market_snapshot": {
-            "source_url": market_snapshot_url,
-            "as_of": snapshot.get("as_of"),
-        },
+        "alerts": alert_rules_service.format_alerts_for_response(alerts),
+        "market_snapshot": {"source_url": market_snapshot_url, "as_of": snapshot.get("as_of"),
+                            "snapshot_id": snapshot.get("snapshot_id")},
     }
 
 
@@ -366,8 +365,10 @@ def _write_alert(params: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(alert_id, str) or not alert_id.strip():
         raise ValueError("alert_id required")
     normalized = _normalize_alert_record(alert)
-    alerts_repository.save_alert(normalized)
-    return {"saved": True, "alert_id": normalized["alert_id"]}
+    if len(alert_id.strip()) > 36:
+        raise ValueError("alert_id exceeds storage limit")
+    replay = alerts_repository.save_alert_once(normalized, generated_time="created_at" not in alert)
+    return {"saved": True, "alert_id": normalized["alert_id"], "idempotent_replay": replay}
 
 
 def _submit_alerts(params: dict[str, Any]) -> dict[str, Any]:
@@ -719,7 +720,7 @@ def _build_receipt(
             status=status,
             ok=bool(ok),
             error=error,
-            idempotent_replay=False,
+            idempotent_replay=bool(evidence.get("idempotent_replay")),
             latency_ms=float(latency_ms),
         )
     except Exception:
@@ -1009,6 +1010,13 @@ def execute_agent_command(cmd: dict[str, Any]) -> dict[str, Any]:
         idem_cache_key = (str(action), idempotency_key)
         cached_receipt = _IDEMPOTENCY_CACHE.get(idem_cache_key)
         if cached_receipt is not None:
+            if cached_receipt.pop("_alert_payload", None) != params.get("alert" if action == "write_alert" else "alerts"):
+                return _build_receipt(
+                    cmd=cmd, meta=meta, ok=False, latency_ms=0.0,
+                    evidence={"action": action, "reason": "idempotency_payload_conflict"},
+                    artifacts=[], error="idempotency_payload_conflict", outputs=None,
+                    status="blocked", retry_budget=retry_budget,
+                )
             replay_evidence = tag_untrusted_payload(
                 dict(cached_receipt.get("evidence") or {}),
                 source_type="tool_output",
@@ -1132,6 +1140,10 @@ def execute_agent_command(cmd: dict[str, Any]) -> dict[str, Any]:
 
     assert result is not None
     evidence = dict(result.evidence)
+    if action == "write_alert" and result.ok and isinstance(result.output, dict):
+        if (result.output.get("result") or {}).get("idempotent_replay"):
+            evidence["idempotent_replay"] = True
+            evidence["replay_source"] = "persisted_alert"
     if isinstance(budget_evidence, dict):
         evidence.update(budget_evidence)
     if idempotency_key is not None:
@@ -1162,7 +1174,8 @@ def execute_agent_command(cmd: dict[str, Any]) -> dict[str, Any]:
         ),
     )
     if is_side_effect and result.ok and idem_cache_key is not None:
-        _IDEMPOTENCY_CACHE.set(idem_cache_key, receipt)
+        payload = params.get("alert" if action == "write_alert" else "alerts")
+        _IDEMPOTENCY_CACHE.set(idem_cache_key, {**receipt, "_alert_payload": payload})
     return receipt
 
 

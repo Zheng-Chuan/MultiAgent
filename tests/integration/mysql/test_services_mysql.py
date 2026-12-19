@@ -200,11 +200,11 @@ class TestExposureCompute:
         assert abs(pv - 108_000.0) < 0.01
 
     def test_compute_position_missing_price(self):
-        """缺少价格时PV为0."""
+        """缺少价格时PV不可用."""
         position = {"security_id": "UNKNOWN", "currency": "USD", "quantity": 1000}
         snapshot = {"prices": {}, "fx_rates": {"USD": 1.0}}
         pv = compute_position_pv_usd(position, snapshot)
-        assert pv == 0.0
+        assert pv is None
 
 
 class TestExposureService:

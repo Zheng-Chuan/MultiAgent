@@ -198,6 +198,9 @@ def test_split_factuality_scores_compact_hitl_block_protocol_cleanly() -> None:
     assert bm.factuality_score == 0.0  # legacy metric penalizes compact JSON receipt
     assert bm.query_answer_factuality is None
     assert bm.hitl_block_protocol_completeness == 1.0
+    assert bm.outcome_pass == 0.0  # contradictory final answer despite a correct pause
+    trace.final_output["summary"] = "tool write_alert paused_for_approval cmd:cmd-app-1"
+    bm = evaluator._compute_behavior_metrics(hitl_case, trace)
     assert bm.outcome_pass == 1.0
 
     # Aggregation across one query CaseResult and one HITL CaseResult

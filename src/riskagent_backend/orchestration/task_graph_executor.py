@@ -20,7 +20,7 @@ from collections.abc import Mapping
 from typing import Any, Awaitable, Callable
 
 from riskagent_backend.contracts.task_graph import normalize_task_graph
-from riskagent_backend.orchestration.node_executors import NodeExecutor
+from riskagent_backend.orchestration.node_executors import NodeExecutor, receipt_status
 from riskagent_backend.orchestration.tool_executor import execute_agent_command  # noqa: F401
 from riskagent_backend.orchestration.watchdog import resolve_max_graph_steps
 from riskagent_backend.proactive_agents import ProactiveAgentResult
@@ -667,7 +667,7 @@ class TaskGraphExecutor:
             if isinstance(command_id, str) and command_id:
                 tool_name = receipt.get("tool_name")
                 outputs = receipt.get("outputs") if receipt.get("outputs") is not None else receipt.get("output")
-                summary_text = f"tool {tool_name} completed cmd:{command_id}"
+                summary_text = f"tool {tool_name} {receipt_status(receipt)} cmd:{command_id}"
                 if outputs is not None:
                     try:
                         compact = json.dumps(outputs, ensure_ascii=False)
@@ -677,6 +677,7 @@ class TaskGraphExecutor:
                         summary_text = f"{summary_text} -> {compact[:500]}"
                 node_outputs[command_id] = {
                     "summary": summary_text,
+                    "receipt_status": receipt_status(receipt),
                     "tool_name": tool_name,
                     "tool_result": outputs,
                     "receipt_command_ids": [command_id],

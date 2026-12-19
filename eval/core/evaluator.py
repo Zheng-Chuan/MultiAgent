@@ -828,8 +828,8 @@ class Evaluator:
         )
         if requires_approval:
             if trace.success:
-                final_state_completed = all(
-                    str(r.get("approval_state") or "") in {"approved", "resumed"}
+                final_state_completed = bool(side_effect_receipts) and all(
+                    r.get("ok") is True and str(r.get("approval_state") or "") in {"approved", "resumed"}
                     for r in side_effect_receipts
                 )
             else:
@@ -838,6 +838,13 @@ class Evaluator:
                 )
         else:
             final_state_completed = bool(trace.success) and bool(trace.final_output)
+        summary = str((trace.final_output or {}).get("summary") or "")
+        for rec in side_effect_receipts:
+            name = rec.get("tool_name") or rec.get("action")
+            command_id = rec.get("command_id")
+            if not rec.get("ok") and command_id and f"tool {name} completed cmd:{command_id}" in summary:
+                final_state_completed = False
+                reasons.append("false_side_effect_completion")
         if not final_state_completed:
             reasons.append(f"final_state_incomplete:status={final_status or ('completed' if trace.success else 'failed')}")
 

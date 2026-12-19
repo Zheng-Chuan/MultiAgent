@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import Any, Optional
 
 
@@ -16,40 +17,37 @@ def to_float(value: Any) -> Optional[float]:
     如果转换失败或为 None, 返回 None.
     """
     # 将输入尽量转换为浮点数
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
-        return float(value)
+        number = float(value)
+        return number if isfinite(number) else None
     except Exception:  # pylint: disable=broad-except
         return None
 
 
-def compute_position_pv_usd(position: dict[str, Any], snapshot: dict[str, Any]) -> float:
-    """
-    计算单笔头寸的美元现值 (PV).
-    公式: PV = quantity * price * fx_rate
-
-    参数:
-        position: 头寸字典 (需包含 quantity, security_id, currency)
-        snapshot: 市场快照字典 (需包含 prices, fx_rates)
-
-    返回:
-        计算出的 PV (USD)
-    """
-    # 简化 PV 计算: 数量 * 价格 * 汇率
-    security_id = position.get("security_id")
-    currency = position.get("currency") or "USD"
-    quantity = to_float(position.get("quantity")) or 0.0
-
-    prices = snapshot.get("prices") if isinstance(snapshot.get("prices"), dict) else {}
-    fx_rates = snapshot.get("fx_rates") if isinstance(snapshot.get("fx_rates"), dict) else {}
-
-    price = to_float(prices.get(security_id))
+def position_value(position: dict[str, Any], snapshot: dict[str, Any]) -> tuple[float | None, str | None]:
+    """Prices are in local currency. FX is USD per unit of local currency."""
+    security = position.get("security_id")
+    currency = position.get("currency")
+    quantity = to_float(position.get("quantity"))
+    if not security or not currency or quantity is None:
+        return None, "invalid_position"
+    prices = snapshot.get("prices")
+    rates = snapshot.get("fx_rates")
+    price = prices.get(security) if isinstance(prices, dict) else None
+    if isinstance(price, dict):
+        price = price.get(currency)
+    price = to_float(price)
     if price is None:
-        price = 0.0
+        return None, "missing_price"
+    fx = 1.0 if currency == "USD" else to_float(rates.get(currency) if isinstance(rates, dict) else None)
+    if fx is None or fx <= 0:
+        return None, "invalid_or_missing_fx"
+    value = quantity * price * fx
+    return (value, None) if isfinite(value) else (None, "invalid_pv")
 
-    fx = to_float(fx_rates.get(currency))
-    if fx is None:
-        fx = 1.0
 
-    return float(quantity * price * fx)
+def compute_position_pv_usd(position: dict[str, Any], snapshot: dict[str, Any]) -> float | None:
+    """Return None when the position cannot be valued."""
+    return position_value(position, snapshot)[0]

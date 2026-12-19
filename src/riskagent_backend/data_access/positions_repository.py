@@ -227,12 +227,12 @@ def fetch_positions_by_desk_for_monitoring(desk: str) -> list[dict[str, Any]]:
             conn.close()
 
 
-def fetch_total_delta() -> float:
+def fetch_total_delta() -> float | None:
     """
     获取整个组合的总 Delta.
 
     返回:
-        总 Delta 值
+        原始 Delta 总和，缺失或空集返回 None。仅供核对，禁止跨因子限额判断
     """
     conn = None
     cursor = None
@@ -241,14 +241,14 @@ def fetch_total_delta() -> float:
         cursor = conn.cursor(pymysql.cursors.DictCursor)
 
         sql = """
-            SELECT SUM(delta) as total_delta
+            SELECT CASE WHEN COUNT(delta)=COUNT(*) THEN SUM(delta) END as total_delta
             FROM positions
         """
         cursor.execute(sql)
         row = cursor.fetchone()
         if row and row["total_delta"] is not None:
             return float(row["total_delta"])
-        return 0.0
+        return None
     except pymysql.MySQLError as e:
         raise map_mysql_error(e, operation="fetch_total_delta") from e
     finally:
@@ -276,7 +276,11 @@ def fetch_desk_delta_summary() -> list[dict[str, Any]]:
         sql = """
             SELECT
                 desk,
-                SUM(delta) as desk_delta,
+                CASE WHEN COUNT(delta)=COUNT(*) THEN SUM(delta) END as desk_delta,
+                COUNT(delta) as delta_count,
+                COUNT(DISTINCT security_id, currency) as factor_count,
+                MIN(security_id) as security_id, MIN(currency) as currency,
+                UTC_TIMESTAMP(6) as observed_at,
                 COUNT(*) as position_count
             FROM positions
             GROUP BY desk

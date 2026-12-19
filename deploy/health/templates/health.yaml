@@ -1,0 +1,28 @@
+{{- $host := required "set host to the public DNS name or IPv4 address" .Values.host -}}
+{{- if not (regexMatch "^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$" $host) -}}
+{{- fail "invalid health host" -}}
+{{- end -}}
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: {{ .Release.Name }}-limit
+spec:
+  rateLimit:
+    average: 5
+    burst: 10
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  entryPoints:
+    - web
+  routes:
+    - kind: Rule
+      match: 'Host(`{{ $host }}`) && Method(`GET`) && Path(`/health`)'
+      middlewares:
+        - name: {{ .Release.Name }}-limit
+      services:
+        - name: mcp-server
+          port: 8000

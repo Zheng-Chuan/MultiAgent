@@ -1,0 +1,2 @@
+# Supply the public DNS name or IPv4 address at install time.
+host: ""

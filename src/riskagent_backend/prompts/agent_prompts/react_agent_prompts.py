@@ -10,7 +10,7 @@ Task: {task}
 Context: {context_text}
 History: {history_text}
 
-Generate a thought about what you should consider or do next. Be specific and relevant to the task.
+State one concrete next step in a single short sentence. Do not restate the task.
 
 Only return the thought text, no JSON format."""
 
@@ -26,7 +26,7 @@ Generate a reasoning that explains why you chose this thought. Consider:
 - What do you need to verify?
 - What are the risks or uncertainties?
 
-Only return the reasoning text, no JSON format."""
+Use at most two concise sentences. Include material uncertainties. No JSON."""
 
 # 占位符: name, thought, reasoning, beliefs_text
 REACT_EVIDENCE_PROMPT_TEMPLATE = """You are {name}. Generate evidence for your reasoning.
@@ -35,7 +35,7 @@ Your thought: {thought}
 Your reasoning: {reasoning}
 Current beliefs: {beliefs_text}
 
-Generate evidence that supports your reasoning. Cite specific sources or data.
+Cite only specific observed data and sources. Use short references instead of repeating whole records. Leave unavailable evidence empty.
 
 Evidence (as JSON with keys like "sources", "data", "references"):"""
 

@@ -58,6 +58,11 @@ _SINGLE_SHOT_CANONICAL_INTENTS: tuple[str, ...] = (
 )
 
 
+def _prompt_json(value: Any) -> str:
+    """Remove insignificant whitespace without dropping business or approval fields."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 # Plan generation and review must use the same vocabulary.
 _PLAN_TOOL_NAMES = ", ".join(json.dumps(name) for name in (
     "submit_alerts", "write_alert", "get_service_metrics", "collect_metrics",
@@ -175,8 +180,8 @@ class ProactiveIntentAgent(BaseProactiveAgent):
 
 Task content: {content}
 Task type: {task_type or "unknown"}
-Task context: {json.dumps(task_context, ensure_ascii=False)}
-Metadata: {json.dumps(metadata or {}, ensure_ascii=False)}
+Task context: {_prompt_json(task_context)}
+Metadata: {_prompt_json(metadata or {})}
 
 Generate a SIMPLE JSON with ONLY these 4 fields:
 - intent: canonical action type chosen strictly from {canonical_list}
@@ -431,11 +436,11 @@ class ProactiveOrchestratorAgent(BaseProactiveAgent):
         if isinstance(ctx.get("event_context"), dict):
             summarized_context["event_context"] = ctx["event_context"]
 
-        prompt = f"""Generate the orchestration plan directly in a single structured JSON response.
+        prompt = f"""Return a compact JSON plan. Use short reasons and no redundant steps. Preserve every requested operation, dependency and approval.
 
-Task: {json.dumps(task, ensure_ascii=False)}
+Task: {_prompt_json(task)}
 
-Context summary: {json.dumps(summarized_context, ensure_ascii=False)}
+Context summary: {_prompt_json(summarized_context)}
 
 Generate JSON with:
 - intent: object with type, confidence, slots
@@ -635,11 +640,11 @@ class ProactiveCriticAgent(BaseProactiveAgent):
         self.clear_llm_interactions()
         plan_steps = orchestrator.get("plan_steps", []) if isinstance(orchestrator, dict) else []
         commands = orchestrator.get("commands") if isinstance(orchestrator, dict) else None
-        prompt = f"""Review the orchestrator plan directly in a single structured JSON response.
+        prompt = f"""Return a concise JSON review. Cite each distinct issue once. Do not repeat the plan.
 
-Task: {json.dumps(task, ensure_ascii=False)}
-Plan steps: {json.dumps(plan_steps, ensure_ascii=False)}
-Commands: {json.dumps(commands, ensure_ascii=False)}
+Task: {_prompt_json(task)}
+Plan steps: {_prompt_json(plan_steps)}
+Commands: {_prompt_json(commands)}
 
 Review checklist:
 1. Allowed target_agent for kind="delegate": ONLY "system_engineer" or "risk_analyst".

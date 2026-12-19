@@ -110,6 +110,10 @@ class NodeExecutor:
         direct_parent_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         retry_budget = self._resolve_retry_budget(task=task, node=node)
+        # This loop owns graph retries. A second budget inside each command
+        # would turn N retries into (N + 1) ** 2 calls on persistent faults.
+        if node.get("kind") == "tool_call":
+            node = {**node, "retry_budget": 0}
         retry_records: list[dict[str, Any]] = []
         last_result: dict[str, Any] | None = None
         for attempt in range(retry_budget + 1):

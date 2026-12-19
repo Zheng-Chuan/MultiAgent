@@ -398,6 +398,9 @@ def build_workflow_output(
         )
         for item in approval_trace
     ) or bool(critic_plan.get("require_human_approval"))
+    final = result.get("final_output") or {}
+    if not approval_trace and isinstance(final, dict) and final.get("decision") in {"needs_clarification", "within_limit"}:
+        approval_required = False
     approval_approved = not approval_required
     if approval_required and approval_trace:
         approval_approved = not any(

@@ -31,6 +31,7 @@ from riskagent_backend.orchestration.observation_tools import (
 from riskagent_backend.orchestration.tool_registry import SideEffectPolicy, ToolMeta, get_tool_meta
 from riskagent_backend.orchestration.watchdog import get_tool_call_watchdog
 from riskagent_backend.services import alert_rules_service
+from riskagent_backend.services import alert_preflight
 from riskagent_backend.services.breach_service import build_abs_delta_breaches
 from riskagent_backend.services.exposure_compute import to_float
 from riskagent_backend.services.exposure_service import complete_sum, exposure_report
@@ -272,7 +273,7 @@ def _monitor_desk_exposure(params: dict[str, Any]) -> dict[str, Any]:
         if isinstance(params.get("market_snapshot"), dict)
         else {}
     )
-    abs_delta_limit = to_float(params.get("abs_delta_limit", 1000000.0))
+    abs_delta_limit = to_float(params.get("abs_delta_limit", alert_preflight.DESK_LIMIT))
     if abs_delta_limit is None or abs_delta_limit < 0:
         raise ValueError("abs_delta_limit must be finite and nonnegative")
     positions = positions_repository.fetch_positions_by_desk_for_monitoring(desk)
@@ -690,6 +691,13 @@ def _build_receipt(
     approval_state = _resolve_approval_state(meta=meta, params=params, ok=ok, error=error) if meta is not None else "unknown"
     approval_trace = _build_approval_trace(meta=meta, params=params, ok=ok, error=error)
     approval_request = _build_command_approval_request(cmd=cmd, meta=meta)
+    if error == "needs_clarification":
+        approval_state, approval_request = "not_required", None
+        approval_trace = {"required": False, "current_state": "not_required", "history": []}
+    if (approval_request and tool_name == "write_alert" and error == "approval_required"
+            and isinstance(params.get("alert_evidence"), dict) and params.get("alert")):
+        approval_request["payload_digest"] = alert_preflight.binding(params)
+        approval_request["evidence"] = dict(params["alert_evidence"])
     normalized_outputs = (
         tag_untrusted_payload(outputs, source_type="tool_output")
         if isinstance(outputs, dict)
@@ -962,6 +970,31 @@ def execute_agent_command(cmd: dict[str, Any]) -> dict[str, Any]:
                 status="blocked",
                 retry_budget=retry_budget,
             )
+
+    if action == "write_alert":
+        missing = alert_preflight.invalid_fields(params.get("alert"))
+        if missing:
+            return _build_receipt(
+                cmd=cmd, meta=meta, ok=False, latency_ms=0.0, evidence={"missing_fields": missing},
+                artifacts=[], error="needs_clarification", outputs=alert_preflight.clarify(*missing),
+                status="blocked", failure_classification="validation", retry_budget=retry_budget,
+            )
+        if params["alert"]["alert_id"].startswith("ev1-") or "alert_evidence" in params:
+            if (not isinstance(params.get("alert_evidence"), dict) or not params["alert_evidence"]
+                    or not params.get("idempotency_key") or cmd.get("idempotency_key") != params["idempotency_key"]):
+                return _build_receipt(
+                    cmd=cmd, meta=meta, ok=False, latency_ms=0.0, evidence={"reason": "missing_binding"},
+                    artifacts=[], error="approval_rejected", outputs=None, status="blocked", retry_budget=retry_budget,
+                )
+        if "alert_evidence" in params and _is_approved(params):
+            approval = params.get("approval") or {}
+            if (approval.get("payload_digest") != alert_preflight.binding(params)
+                    or approval.get("impact_scope") != ["desk:" + params["alert"]["desk"]]
+                    or not approval.get("actor")):
+                return _build_receipt(
+                    cmd=cmd, meta=meta, ok=False, latency_ms=0.0, evidence={"reason": "scope_or_payload_changed"},
+                    artifacts=[], error="approval_rejected", outputs=None, status="blocked", retry_budget=retry_budget,
+                )
 
     if meta.capability == "side_effect" and _get_side_effect_policy(meta).require_approval and not _is_approved(params):
         inc_counter("rm_agent_command_denied_total", labels={"target_agent": str(target), "action": str(action)})

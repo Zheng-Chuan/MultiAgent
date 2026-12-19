@@ -60,13 +60,6 @@ def _ensure_governed_side_effect_step(
     ):
         return plan_output
 
-    ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
-    severity = str(payload.get("risk_level") or ctx.get("risk_level") or "HIGH").strip().upper()
-    if severity not in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
-        severity = "HIGH"
-    desk = str(ctx.get("desk") or "general").strip() or "general"
-    task_id = str(task.get("task_id") or "alert").strip() or "alert"
-
     existing_ids = {str(n.get("step_id") or "") for n in nodes if isinstance(n, dict)}
     hitl_step_id = "step_hitl_write_alert"
     suffix = 1
@@ -81,12 +74,6 @@ def _ensure_governed_side_effect_step(
         "target_agent": "manager",
         "reason": "Governed HITL side-effect gate for alert write",
         "params": {
-            "alert": {
-                "alert_id": f"draft-{task_id}",
-                "severity": severity,
-                "desk": desk,
-                "message": content[:200] or "risk alert",
-            },
             "reason": content[:200] or "side_effect_alert_write",
         },
     }

@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import time
 from typing import Any, Awaitable, Callable
 
+from riskagent_backend.services import alert_preflight
 from riskagent_backend.contracts.agent_messages import validate_agent_receipt
 from riskagent_backend.contracts.approval import (
     build_approval_summary_text,
@@ -194,6 +196,9 @@ class NodeExecutor:
     ) -> dict[str, Any]:
         kind = str(node.get("kind") or "")
         step_id = str(node.get("step_id") or "")
+        # A pending step approval must never be requested for a non-executable draft.
+        if kind == "tool_call" and node.get("tool_name") == "write_alert":
+            return await asyncio.to_thread(self._execute_tool_call_node, task=task, node=node, step_id=step_id)
         step_approval_result = self._check_step_approval(node=node)
         if step_approval_result is not None:
             return step_approval_result
@@ -293,34 +298,6 @@ class NodeExecutor:
         elif tool_name == "search_similar_alerts" and not str(filled.get("query") or "").strip():
             q = ctx.get("query")
             filled["query"] = q.strip() if isinstance(q, str) and q.strip() else (content[:200] or "risk alert")
-        elif tool_name == "write_alert":
-            severity = str(payload.get("risk_level") or ctx.get("risk_level") or "HIGH").strip().upper()
-            if severity not in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
-                severity = "HIGH"
-            desk = str(ctx.get("desk") or "general").strip() or "general"
-            if not isinstance(filled.get("alert"), dict) or not filled["alert"]:
-                filled["alert"] = {
-                    "alert_id": f"draft-{step_id}",
-                    "severity": severity,
-                    "desk": desk,
-                    "message": content[:200] or "risk alert",
-                }
-            if not str(filled.get("reason") or "").strip():
-                filled["reason"] = content[:200] or "side_effect_alert_write"
-        elif tool_name == "submit_alerts":
-            if not isinstance(filled.get("alerts"), list) or not filled["alerts"]:
-                severity = str(payload.get("risk_level") or ctx.get("risk_level") or "HIGH").strip().upper()
-                if severity not in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
-                    severity = "HIGH"
-                desk = str(ctx.get("desk") or "general").strip() or "general"
-                filled["alerts"] = [
-                    {
-                        "alert_id": f"draft-{step_id}",
-                        "severity": severity,
-                        "desk": desk,
-                        "message": content[:200] or "risk alert",
-                    }
-                ]
         return filled
 
     def _execute_tool_call_node(self, *, task: dict[str, Any], node: dict[str, Any], step_id: str) -> dict[str, Any]:
@@ -331,10 +308,28 @@ class NodeExecutor:
         if meta is None:
             return {"status": "failed", "error": f"unknown_tool:{tool_name}", "failure_classification": "dependency"}
         raw_params = dict(node.get("params")) if isinstance(node.get("params"), dict) else {}
-        params = self._backfill_tool_params(tool_name=tool_name, params=raw_params, task=task, step_id=step_id)
+        if tool_name == "write_alert":
+            if str(node.get("target_agent") or meta.owner).strip() != "manager":
+                return {"status": "blocked", "error": "rbac_denied", "failure_classification": "permission"}
+            decision = alert_preflight.prepare(task)
+            if decision["decision"] != "ready":
+                clarify = decision["decision"] == "needs_clarification"
+                return {"status": "blocked" if clarify else "stopped", "output": decision,
+                        "final_output": decision, "tool_name": tool_name,
+                        "error": "needs_clarification" if clarify else None,
+                        "failure_classification": "validation" if clarify else None}
+            step_approval = self._check_step_approval(node=node)
+            if step_approval is not None:
+                return step_approval
+            # The command approval handler resumes the frozen command. No planner
+            # approval, scenario label or inferred numeric value crosses this boundary.
+            params = {"alert": decision["alert"], "reason": decision["alert"]["message"],
+                      "alert_evidence": decision["evidence"]}
+        else:
+            params = self._backfill_tool_params(tool_name=tool_name, params=raw_params, task=task, step_id=step_id)
         # 当 HITL_AUTO_APPROVE 显式启用时，自动为 side_effect 工具注入审批
         if meta.capability == "side_effect":
-            if hitl_auto_approve_enabled() and not isinstance(params.get("approval"), dict):
+            if tool_name != "write_alert" and hitl_auto_approve_enabled() and not isinstance(params.get("approval"), dict):
                 params["approval"] = {"approved": True, "state": "approved"}
         task_budget = task.get("tool_budget") if isinstance(task.get("tool_budget"), dict) else {}
         if task_budget and "_budget" not in params:

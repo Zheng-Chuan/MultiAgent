@@ -99,6 +99,8 @@ def normalize_approval_request(request: dict[str, Any]) -> dict[str, Any]:
         "risk_level": risk_level,
         "impact_scope": impact_scope,
         "recommended_action": recommended_action,
+        **({"payload_digest": req["payload_digest"]} if isinstance(req.get("payload_digest"), str) else {}),
+        **({"evidence": dict(req["evidence"])} if isinstance(req.get("evidence"), dict) else {}),
     }
 
 

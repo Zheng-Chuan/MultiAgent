@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from ast import literal_eval
@@ -307,6 +308,8 @@ class TaskGraphExecutor:
                     should_stop = True
                     status = "blocked"
                     blocked_step_id = step_id
+                    if node_result.get("error") == "needs_clarification":
+                        final_output = dict(node_result["output"])
                     if isinstance(node_result.get("output"), dict):
                         node_outputs[step_id] = node_result["output"]
                     err = node_result.get("error")

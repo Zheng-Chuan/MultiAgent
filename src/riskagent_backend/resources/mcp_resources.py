@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 
 from mcp.server import FastMCP
 
+from riskagent_backend.services.alert_preflight import DESK_LIMIT
+
 
 def register_resources(mcp: FastMCP) -> None:
     """注册 MCP Resources."""
@@ -35,7 +37,7 @@ def register_resources(mcp: FastMCP) -> None:
         mime_type="application/json",
     )
     def resource_global_limits() -> str:
-        payload = {"abs_delta_limit": 1000000.0}
+        payload = {"abs_delta_limit": float(DESK_LIMIT)}
         return json.dumps(payload, ensure_ascii=False)
 
     @mcp.resource(

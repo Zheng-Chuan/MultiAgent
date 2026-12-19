@@ -176,27 +176,13 @@ class ProactiveIntentAgent(BaseProactiveAgent):
             task_context = {}
 
         canonical_list = json.dumps(list(_SINGLE_SHOT_CANONICAL_INTENTS), ensure_ascii=False)
-        prompt = f"""Classify the user task intent and extract entities in a single structured JSON response.
-
-Task content: {content}
-Task type: {task_type or "unknown"}
-Task context: {_prompt_json(task_context)}
+        prompt = f"""Task: {content}
+Type: {task_type or "unknown"}
+Context: {_prompt_json(task_context)}
 Metadata: {_prompt_json(metadata or {})}
 
-Generate a SIMPLE JSON with ONLY these 4 fields:
-- intent: canonical action type chosen strictly from {canonical_list}
-For an analysis or report resumed from a checkpoint, classify the requested deliverable as analyze. Use recover for restoring a failed service or replanning after an unsuccessful operation.
-- slots: extracted entities as key-value pairs (e.g. trader_id, desk, limit)
-- confidence: 0.0 to 1.0
-- risk: "LOW", "MEDIUM", or "HIGH"
-
-Example:
-{{
-  "intent": "query_positions",
-  "slots": {{"trader_id": "TRADER-001"}},
-  "confidence": 0.95,
-  "risk": "LOW"
-}}"""
+Return only intent, slots, confidence and risk as JSON. Choose intent ONLY from {canonical_list}.
+Use analyze for checkpoint-resumed analysis or reports, recover for failed service restoration or replanning after failure."""
 
         start_time = time.time()
         try:
@@ -436,24 +422,16 @@ class ProactiveOrchestratorAgent(BaseProactiveAgent):
         if isinstance(ctx.get("event_context"), dict):
             summarized_context["event_context"] = ctx["event_context"]
 
-        prompt = f"""Return a compact JSON plan. Use short reasons and no redundant steps. Preserve every requested operation, dependency and approval.
+        prompt = f"""Task: {_prompt_json(task)}
+Context: {_prompt_json(summarized_context)}
 
-Task: {_prompt_json(task)}
-
-Context summary: {_prompt_json(summarized_context)}
-
-Generate JSON with:
-- intent: object with type, confidence, slots
-- plan_steps: list of step objects, each MUST include kind, step_id, reason. For kind=delegate include target_agent. For kind=tool_call include tool_name AND params dict (extract trader_id / desk / query / alert & reason from the task).
-- commands: list or null
-- evidence: object with at least a "fields" key containing a list of referenced field names, e.g. {{"fields": ["intent", "plan_steps"]}}
-
-STRICT ROUTING RULES:
-1. Allowed target_agent for kind="delegate": ONLY "system_engineer" or "risk_analyst". NEVER invent names like "critic", "analysis_agent", "memory_agent", "approval_coordinator_agent", "reviewer", or "domain_expert".
-2. Allowed tool_name for kind="tool_call": ONLY {_PLAN_TOOL_NAMES}. For recent alert records use kind="tool_call", tool_name="get_recent_alerts" with integer limit (1-100, default 10), not a delegate step. Use "get_service_metrics" for service health and "search_similar_alerts" for semantic similarity only (NEVER invent "query_alerts" or "list_alerts").
-3. For tasks with has_side_effect=true asking to write alerts or request approval before execution, include a governed kind="tool_call" step with tool_name="write_alert" (with alert dict and reason in params, WITHOUT pre-approval) followed by "finalize", so deterministic HITL approval gating executes cleanly.
-4. For proactive monitoring events without side-effect gating, do not generate plan steps with kind "ask_human".
-"""
+Return compact JSON per system schema. Preserve all requested operations and dependencies. Include evidence.fields listing referenced fields.
+Every step needs kind, step_id and a short reason.
+- delegate target_agent ONLY "system_engineer" or "risk_analyst".
+- tool_call requires params from task and tool_name ONLY from {_PLAN_TOOL_NAMES}.
+- Recent alerts require get_recent_alerts (integer limit 1-100, default 10). Use get_service_metrics for health, search_similar_alerts only for semantic similarity.
+- For has_side_effect=true alert writes or approval requests, use governed write_alert with alert dict and reason in params, WITHOUT pre-approval, then finalize for HITL.
+- No ask_human in autonomous monitoring."""
 
         start_time = time.time()
         try:
@@ -640,25 +618,15 @@ class ProactiveCriticAgent(BaseProactiveAgent):
         self.clear_llm_interactions()
         plan_steps = orchestrator.get("plan_steps", []) if isinstance(orchestrator, dict) else []
         commands = orchestrator.get("commands") if isinstance(orchestrator, dict) else None
-        prompt = f"""Return a concise JSON review. Cite each distinct issue once. Do not repeat the plan.
-
-Task: {_prompt_json(task)}
+        prompt = f"""Task: {_prompt_json(task)}
 Plan steps: {_prompt_json(plan_steps)}
 Commands: {_prompt_json(commands)}
 
-Review checklist:
-1. Allowed target_agent for kind="delegate": ONLY "system_engineer" or "risk_analyst".
-2. Allowed tool_name for kind="tool_call": ONLY {_PLAN_TOOL_NAMES}.
-3. Parameter completeness: e.g. query_positions_by_trader has trader_id; query_positions_by_desk has desk; write_alert/submit_alerts has alert/reason.
-4. HITL side-effect rules: if task has_side_effect=true or plan includes write_alert/submit_alerts, set require_human_approval=true (do NOT reject a valid plan solely because write_alert awaits HITL gating).
-
-Generate JSON with:
-- ok: boolean
-- risk_level: "LOW", "MEDIUM", or "HIGH"
-- issues: list of {{code, message, severity}}
-- require_human_approval: boolean
-- suggested_fixes: list of strings
-- evidence: object (e.g. {{"fields": ["plan_steps"]}})"""
+Return concise JSON per system schema. Cite each issue once.
+- delegate target_agent ONLY "system_engineer" or "risk_analyst".
+- tool_call tool_name ONLY {_PLAN_TOOL_NAMES}.
+- Verify required params including trader_id for trader queries, desk for desk queries, alert/reason for writes.
+- Set require_human_approval=true for has_side_effect=true or write_alert/submit_alerts. Pending approval alone does not invalidate a plan."""
 
         start_time = time.time()
         try:

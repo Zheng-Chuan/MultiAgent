@@ -53,3 +53,10 @@ def test_fallback_matches_receipt(status, error, expected):
     )
     assert output["summary"] == f"tool write_alert {expected} cmd:a"
     assert output["task_graph_completed"] == (status == "completed")
+
+
+@pytest.mark.parametrize("ids", [["a", "A"], ["x", "x"], [None], [""], ["a" * 37]])
+def test_batch_requires_unambiguous_ids(ids, monkeypatch):
+    monkeypatch.setattr(repo, "save_batch_once", lambda *_: pytest.fail("unexpected write"))
+    with pytest.raises(ValueError):
+        tools._submit_alerts({"alerts": [{"alert_id": i} for i in ids]})

@@ -567,5 +567,5 @@ def test_run_only_passk_outcome_assertion_and_split_factuality(monkeypatch, tmp_
     )
     md_text = md_path.read_text(encoding="utf-8")
     assert "OutcomeAssertion" in md_text
-    assert "Query Answer Factuality" in md_text
+    assert "关键词覆盖率" in md_text and "Keyword Coverage" in md_text
     assert "HITL Block Protocol Completeness" in md_text

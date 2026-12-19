@@ -57,17 +57,46 @@ def save_alert_once(alert: Dict[str, Any], *, generated_time: bool) -> bool:
         saved = get_alert_by_id(alert["alert_id"])
         if not saved:
             raise
-        for key, value in alert.items():
-            if key == "created_at" and generated_time:
-                continue
-            if key not in saved:
-                raise ValueError("alert_payload_conflict") from exc
-            if key in {"metric_value", "threshold_value", "breach_amount"}:
-                value = Decimal(str(value))
-            if key in {"created_at", "acknowledged_at"} and isinstance(value, str):
-                value = datetime.fromisoformat(value)
-            if saved[key] != value:
-                raise ValueError("alert_payload_conflict") from exc
+        _verify_replay(saved, alert, generated_time)
+        return True
+    return False
+
+
+def _verify_replay(saved: dict, alert: dict, generated_time: bool) -> None:
+    for key, value in alert.items():
+        if key == "created_at" and generated_time:
+            continue
+        if key not in saved:
+            raise ValueError("alert_payload_conflict")
+        if key in {"metric_value", "threshold_value", "breach_amount"}:
+            value = Decimal(str(value))
+        if key in {"created_at", "acknowledged_at"} and isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        if saved[key] != value:
+            raise ValueError("alert_payload_conflict")
+
+
+def save_batch_once(alerts: list[dict], generated_ids: set[str]) -> bool:
+    """The INSERT transaction rolls back in full on any duplicate.
+
+    A replay succeeds only if the entire batch already exists unchanged.
+    A partially overlapping batch must not create the remaining records.
+    """
+    try:
+        save_alerts_batch(alerts)
+    except DataAccessError as exc:
+        cause = exc.cause
+        if not isinstance(cause, IntegrityError) or cause.orig.args[:1] != (1062,):
+            raise
+        with get_engine().begin() as conn:
+            for alert in sorted(alerts, key=lambda r: r["alert_id"]):
+                alert_id = alert["alert_id"]
+                saved = conn.execute(
+                    text("SELECT * FROM alerts WHERE alert_id = :id FOR UPDATE"), {"id": alert_id}
+                ).mappings().first()
+                if not saved:
+                    raise ValueError("partial_batch_conflict") from exc
+                _verify_replay(dict(saved), alert, alert_id in generated_ids)
         return True
     return False
 
@@ -155,7 +184,7 @@ def get_alerts_by_request_id(request_id: str) -> List[Dict[str, Any]]:
     sql = text("""
         SELECT * FROM alerts
         WHERE request_id = :request_id
-        ORDER BY created_at DESC
+        ORDER BY created_at DESC, alert_id ASC
     """)
 
     try:
@@ -203,7 +232,7 @@ def get_recent_alerts(
     sql = text(f"""
         SELECT * FROM alerts
         WHERE {where_clause}
-        ORDER BY created_at DESC
+        ORDER BY created_at DESC, alert_id ASC
         LIMIT :limit
     """)
 

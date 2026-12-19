@@ -35,7 +35,7 @@ def fetch_all_positions() -> list[dict[str, Any]]:  # pylint: disable=duplicate-
                 SELECT position_id, trader_id, desk, security_id,
                        quantity, delta, entry_date, currency
                 FROM positions
-                ORDER BY entry_date DESC
+                ORDER BY entry_date DESC, position_id ASC
                 """
             )
             return list(cursor.fetchall())
@@ -114,7 +114,7 @@ def fetch_positions_by_trader(
         query += " AND entry_date <= %s"
         params.append(end_date)
 
-    query += " ORDER BY entry_date DESC LIMIT %s OFFSET %s"
+    query += " ORDER BY entry_date DESC, position_id ASC LIMIT %s OFFSET %s"
     params.extend([limit, offset])
 
     conn = get_engine().raw_connection()
@@ -171,7 +171,7 @@ def fetch_positions_by_desk(
         query += " AND entry_date <= %s"
         params.append(end_date)
 
-    query += " ORDER BY entry_date DESC LIMIT %s OFFSET %s"
+    query += " ORDER BY entry_date DESC, position_id ASC LIMIT %s OFFSET %s"
     params.extend([limit, offset])
 
     conn = get_engine().raw_connection()

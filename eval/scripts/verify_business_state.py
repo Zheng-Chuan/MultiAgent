@@ -1,7 +1,7 @@
 """Run against a disposable local copy of scripts/init_db.sql only.
 
 Requires MYSQL_DATABASE=riskagent_verification and HITL_AUTO_APPROVE=false.
-The test writes one distinct alert and leaves it for inspection.
+The test writes three distinct alerts and leaves it for inspection.
 """
 import json
 import uuid
@@ -24,7 +24,7 @@ def verify() -> dict:
         with get_engine().connect() as conn:
             return [tuple(row) for row in conn.execute(text(sql))]
 
-    expected = rows("SELECT alert_id FROM alerts ORDER BY created_at DESC LIMIT 5")
+    expected = rows("SELECT alert_id FROM alerts ORDER BY created_at DESC, alert_id ASC LIMIT 5")
     actual = tools._get_recent_alerts({"limit": 5})
     assert actual["count"] == len(expected) == 5
     assert [a["alert_id"] for a in actual["alerts"]] == [r[0] for r in expected]
@@ -79,7 +79,36 @@ def verify() -> dict:
     tools.reset_idempotency_cache()
     assert tools.execute_agent_command(changed)["status"] == "failed"
     assert rows(sql) == after
-    return {"positions": count, "delta_verified": True, "recent_alerts_verified": len(expected),
+    batch = [{"alert_id": str(uuid.uuid4()), "desk": "EQ", "metric_value": v} for v in (42, 75)]
+
+    def submit(state, records):
+        cmd = command(state)
+        cmd["action"] = "submit_alerts"
+        cmd["params"].pop("alert")
+        cmd["params"]["alerts"] = records
+        cmd["idempotency_key"] = f"batch-{alert_id}"
+        return cmd
+
+    for state in (None, "rejected"):
+        assert not tools.execute_agent_command(submit(state, batch))["ok"]
+        assert rows(sql) == after
+    assert tools.execute_agent_command(submit("approved", batch))["ok"]
+    batch_after = rows(sql)
+    assert len(batch_after) == len(after) + 2
+    for record in batch:
+        saved = tools.alerts_repository.get_alert_by_id(record["alert_id"])
+        assert saved["metric_value"] == record["metric_value"] and saved["desk"] == record["desk"]
+    tools.reset_idempotency_cache()
+    replay_batch = tools.execute_agent_command(submit("approved", batch))
+    assert replay_batch["ok"] and replay_batch["outputs"]["result"]["idempotent_replay"]
+    assert rows(sql) == batch_after
+    for conflict in ({"alert_id": str(uuid.uuid4())}, {**batch[0], "metric_value": 999}):
+        tools.reset_idempotency_cache()
+        assert not tools.execute_agent_command(submit("approved", [conflict, batch[1]]))["ok"]
+        assert rows(sql) == batch_after
+    return {"batch": {"approved_writes": 2, "pending_or_rejected_writes": 0,
+                      "replay_writes": 0, "conflicts_rolled_back": 2},
+            "positions": count, "delta_verified": True, "recent_alerts_verified": len(expected),
             "pending_status": pending["status"], "unapproved_writes": 0, "approved_writes": 1,
             "duplicate_writes": 0, "payload_conflicts_rejected": 2, "restart_replay_status": cold_status, "same_process_replay_status": replay["status"]}
 

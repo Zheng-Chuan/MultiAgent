@@ -327,6 +327,20 @@ class TaskGraphExecutor:
         if not final_output:
             final_output = self._build_fallback_final_output(task=task, delegate_results=delegate_results, receipts=receipts)
 
+        # Keep the human summary short without losing verified read results.
+        reads = []
+        for receipt in receipts:
+            output = receipt.get("outputs") or receipt.get("output")
+            if not receipt.get("ok") or not isinstance(output, dict):
+                continue
+            action = output.get("action")
+            if action in {"query_all_positions", "query_positions_by_trader", "query_positions_by_desk",
+                          "calculate_total_delta", "get_recent_alerts"} and isinstance(output.get("result"), dict):
+                reads.append({"command_id": receipt.get("command_id"), "action": action,
+                              "trust_level": "untrusted", "result": output["result"]})
+        if reads:
+            final_output = {**final_output, "business_reads": reads}
+
         return {
             "status": status,
             "task_graph": {

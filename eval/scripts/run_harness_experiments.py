@@ -735,6 +735,8 @@ async def _evaluate_single_case(
         "latency_ms": lat_ms,
         "actual_status": actual_status,
         "approval_triggered": approval_triggered,
+        "business_reads": (cr.trace.final_output or {}).get("business_reads", []),
+        "task_graph_completed": (cr.trace.final_output or {}).get("task_graph_completed"),
         "receipt_summary": receipt_summary,
         "final_output_for_judge": _format_final_output_preserving_receipts(cr.trace.final_output, max_chars=2400),
         "final_output_preview": json.dumps(cr.trace.final_output, ensure_ascii=False)[:350],

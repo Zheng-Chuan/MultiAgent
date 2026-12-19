@@ -181,8 +181,7 @@ def _query_positions_by_desk(params: dict[str, Any]) -> dict[str, Any]:
     desk = params.get("desk")
     if not isinstance(desk, str) or not desk.strip():
         raise ValueError("desk required")
-    limit = params.get("limit", 50)
-    offset = params.get("offset", 0)
+    limit, offset = normalize_limit_offset(params.get("limit"), params.get("offset"), default_limit=50)
     start_date = params.get("start_date")
     end_date = params.get("end_date")
     positions = positions_repository.fetch_positions_by_desk(
@@ -199,6 +198,7 @@ def _query_positions_by_desk(params: dict[str, Any]) -> dict[str, Any]:
         "position_count": len(normalized_positions),
         "total_delta": total_delta,
         "delta_scope": "raw_page_sum_no_fx_conversion",
+        "page": {"limit": limit, "offset": offset, "start_date": start_date, "end_date": end_date},
         "positions": normalized_positions,
     }
 
@@ -235,6 +235,7 @@ def _query_positions_by_trader(params: dict[str, Any]) -> dict[str, Any]:
         "position_count": len(normalized_positions),
         "total_delta": total_delta,
         "delta_scope": "raw_page_sum_no_fx_conversion",
+        "page": {"limit": limit, "offset": offset, "start_date": start_date, "end_date": end_date},
         "positions": normalized_positions,
         "message": f"未找到交易员 {trader_id.strip()} 的头寸记录." if not normalized_positions else None,
     }
@@ -377,8 +378,22 @@ def _submit_alerts(params: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("alerts required")
     if not alerts:
         return {"saved": 0}
-    alerts_repository.save_alerts_batch(alerts)
-    return {"saved": len(alerts)}
+    records = []
+    seen: set[str] = set()
+    generated_ids: set[str] = set()
+    for alert in alerts:
+        raw_id = alert.get("alert_id") if isinstance(alert, dict) else None
+        if not isinstance(raw_id, str) or not 1 <= len(raw_id.strip()) <= 36:
+            raise ValueError("invalid batch alert_id")
+        alert_id = raw_id.strip()
+        if alert_id.casefold() in seen:
+            raise ValueError("duplicate batch alert_id")
+        seen.add(alert_id.casefold())
+        if "created_at" not in alert:
+            generated_ids.add(alert_id)
+        records.append(_normalize_alert_record(alert))
+    replay = alerts_repository.save_batch_once(records, generated_ids)
+    return {"saved": len(records), "inserted": 0 if replay else len(records), "idempotent_replay": replay}
 
 
 _ENGINEER_ALLOWLIST.update(

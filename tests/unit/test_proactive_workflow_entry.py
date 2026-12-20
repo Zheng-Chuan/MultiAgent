@@ -24,10 +24,17 @@ async def test_proactive_workflow_runs_and_writes_memory(tmp_path, monkeypatch):
 
     from riskagent_backend.llm import llm_client
 
-    async def _fake_chat(self, *, messages, model=None, temperature=0.2, max_tokens=None):
+    selectors = set()
+
+    async def _fake_chat(self, *, messages, model=None, temperature=0.2, max_tokens=None,
+                         stage="", agent_name="", response_format=None):
         sys_prompt = (messages[0] or {}).get("content") if isinstance(messages, list) and messages else ""
         user_prompt = (messages[1] or {}).get("content") if isinstance(messages, list) and len(messages) > 1 else ""
-        if isinstance(sys_prompt, str) and "intent extraction agent" in sys_prompt:
+        if stage == "action" and agent_name in {"risk_analyst", "system_engineer"}:
+            assert "action_type" in sys_prompt and "tool_call" in sys_prompt
+            selectors.add(agent_name)
+            obj = {"action_type": "finalize", "action": {}}
+        elif isinstance(sys_prompt, str) and "intent extraction agent" in sys_prompt:
             obj = {
                 "schema_version": "intent_output.v2",
                 "primary_intent_type": "check_system",
@@ -113,6 +120,7 @@ async def test_proactive_workflow_runs_and_writes_memory(tmp_path, monkeypatch):
 
     out = await run_proactive_workflow(task=task)
     assert out.get("ok") is True
+    assert selectors == {"risk_analyst", "system_engineer"}
 
     result = out
     assert isinstance(result, dict)

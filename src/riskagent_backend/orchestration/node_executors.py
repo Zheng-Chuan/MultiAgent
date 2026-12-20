@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import time
+from threading import Event
 from typing import Any, Awaitable, Callable
 
 from riskagent_backend.services import alert_preflight
@@ -78,7 +79,8 @@ class NodeExecutor:
     """执行单个 TaskGraph 节点."""
 
     def __init__(self, *, delegate_handlers: dict[str, DelegateHandler],
-                 history: alert_preflight.HistoricalBook | None = None) -> None:
+                 history: alert_preflight.HistoricalBook | None = None, alert_host=None) -> None:
+        self._alert_host = alert_host
         self._history = history
         self._delegate_handlers = dict(delegate_handlers)
 
@@ -200,6 +202,32 @@ class NodeExecutor:
         step_id = str(node.get("step_id") or "")
         # A pending step approval must never be requested for a non-executable draft.
         if kind == "tool_call" and node.get("tool_name") == "write_alert":
+            if self._alert_host is not None:
+                if node.get("target_agent") != "manager":
+                    return {"status": "blocked", "error": "rbac_denied", "failure_classification": "permission"}
+                parents = {key: node_outputs.get(key) for key in self._extract_direct_parent_ids(node, direct_parent_ids)}
+                cancelled = Event()
+                try:
+                    outcome = await asyncio.to_thread(self._alert_host.execute, task, step_id, parents, cancelled)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+                receipt = outcome.pop("receipt", None)
+                decision = outcome["decision"]
+                ok = decision == "completed" and outcome.get("verified") is True and bool(
+                    receipt and receipt.get("ok") is True and validate_agent_receipt(receipt)[0]
+                )
+                stopped = decision in {"explained", "approval_requested", "within_limit"}
+                result = dict(status="completed" if ok else "stopped" if stopped else "blocked",
+                              tool_name="write_alert", output=outcome, final_output=outcome)
+                if not ok and not stopped:
+                    result.update(error=decision if decision != "completed" else "unverified_receipt",
+                                  failure_classification="validation")
+                if receipt:
+                    command_id = receipt.get("command_id")
+                    result.update(receipt=receipt, command_id=command_id, receipt_command_ids=[command_id],
+                                  approval_record=self._build_command_approval_record(step_id=step_id, receipt=receipt))
+                return result
             return await asyncio.to_thread(self._execute_tool_call_node, task=task, node=node, step_id=step_id)
         step_approval_result = self._check_step_approval(node=node)
         if step_approval_result is not None:

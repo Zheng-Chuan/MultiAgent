@@ -92,7 +92,8 @@ class ProactiveBackEndWorkflow:
     4. 动态协作,非固定流程
     """
     
-    def __init__(self) -> None:
+    def __init__(self, *, alert_host=None) -> None:
+        self._alert_host = alert_host
         self._intent_agent = ProactiveIntentAgent()
         self._orchestrator_agent = ProactiveOrchestratorAgent()
         self._critic_agent = ProactiveCriticAgent()
@@ -415,6 +416,7 @@ class ProactiveBackEndWorkflow:
             )
             # ===== Step 4: TaskGraph Execution =====
             await run_execution_stage(
+                alert_host=getattr(self, "_alert_host", None),
                 state=state,
                 runtime_task_store=runtime_task_store,
                 memory_store=memory_store,

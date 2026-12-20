@@ -40,6 +40,7 @@ class AlertDialogue:
         self._lock = RLock()
         self._pending = None
         self._committed = False
+        self.receipt = None
 
     def _result(self, decision, **details):
         return {
@@ -167,6 +168,7 @@ class AlertDialogue:
                 )
             except (DataAccessError, TimeoutError, ConnectionError):
                 receipt = {}
+            self.receipt = deepcopy(receipt)
             # Missing receipt may mean COMMIT succeeded. Never infer success
             # solely from an in-process cache or a successful transport call.
             try:

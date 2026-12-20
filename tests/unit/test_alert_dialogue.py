@@ -192,3 +192,111 @@ def test_original_action_bounds_fields_and_approval(tmp_path):
     assert requested_goal("请立即创建预警") == "write"
     assert requested_goal("请勿写入告警") == "explain"
     assert requested_goal("请恢复任务并写入预警") == "resume"
+
+
+def test_service_executes_only_fresh_scoped_and_attested_graph(tmp_path, monkeypatch):
+    from dataclasses import replace
+    import asyncio
+    from riskagent_backend.orchestration.alert_host import Session, Review, AlertHost
+    from riskagent_backend.orchestration.task_graph_executor import TaskGraphExecutor
+    from riskagent_backend.services.alert_preflight import fingerprint
+
+    op = Operator("reviewer", frozenset({"FX"}), int(time.time()) + 100, b"o" * 32)
+    original = Session(
+        "analyst", "请写入预警", op.expires, op.desks, book("FX", "EQ"), (op,)
+    )
+    active = original
+    saved = {}
+    monkeypatch.setattr(
+        ad.alerts_repository,
+        "save_alert_once",
+        lambda record, **kw: saved.update({record["alert_id"]: record}) or False,
+    )
+    monkeypatch.setattr(ad.alerts_repository, "get_alert_by_id", saved.get)
+
+    def review(app):
+        nonlocal active
+        if mode == "pause":
+            return None
+        if mode == "withdraw":
+            active = None
+        if mode == "change":
+            active = replace(active, book=book("FX", limit=11))
+        if mode == "revoke":
+            active = replace(active, operators=())
+        return Review(app["digest"], mode != "reject", op.credential)
+
+    def service():
+        return AlertHost(
+            tmp_path / "host",
+            load=lambda owner, task, step: active if owner == "s" else None,
+            review=review,
+        )
+
+    task = dict(task_id="job", session_id="s", content=original.instruction)
+    mode = "accept"
+
+    def run():
+        return asyncio.run(
+            TaskGraphExecutor(delegate_handlers={}, alert_host=service()).execute(
+                task=task,
+                task_graph=dict(
+                    schema_version="task_graph.v1",
+                    nodes=[
+                        dict(
+                            step_id="alert",
+                            kind="tool_call",
+                            tool_name="write_alert",
+                            target_agent="manager",
+                            reason="write",
+                            status="pending",
+                            params={"approval": {"approved": True}},
+                        )
+                    ],
+                    edges=[],
+                ),
+                execution_state={"completed_steps": ["alert"]},
+            )
+        )
+
+    assert (
+        service().execute(task, "alert", {"read": {}})["decision"] == "context_conflict"
+    )
+    active = replace(original, parent_digests={"read": fingerprint({"desk": "FX"})})
+    assert (
+        service().execute(task, "alert", {"read": {"desk": "EQ"}})["decision"]
+        == "context_conflict"
+    )
+    active = replace(original, fields={"desk": "FX"})
+    assert (
+        service().execute(dict(task, context={"desk": "EQ"}), "alert", {})["decision"]
+        == "context_conflict"
+    )
+    active = replace(original, desks=frozenset({"FX", "EQ"}))
+    assert run()["final_output"]["decision"] == "needs_clarification"
+    for mode, decision in (
+        ("withdraw", "revoked"),
+        ("change", "revoked"),
+        ("revoke", "rejected"),
+        ("reject", "rejected"),
+    ):
+        active = original
+        task["task_id"] = mode
+        assert run()["final_output"]["decision"] == decision
+    assert not saved
+    active = original
+    task["task_id"] = "target"
+    mode = "pause"
+    assert run()["final_output"]["decision"] == "awaiting_approval"
+    mode = "accept"
+    task["content"] = "请恢复任务并写入预警"
+    active = replace(original, instruction=task["content"])
+    task["task_id"] = "other"
+    assert run()["final_output"]["decision"] == "stale_or_replayed"
+    task["task_id"] = "target"
+    result = run()
+    assert (
+        result["status"] == "completed" and result["final_output"]["verified"]
+    ), result
+    assert result["receipts"][0]["ok"] and len(saved) == 1
+    assert run()["final_output"]["decision"] == "stale_or_replayed"

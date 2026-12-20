@@ -55,12 +55,14 @@ class TaskGraphExecutor:
         on_node_completed: NodeLifecycleHandler | None = None,
         max_graph_steps: int | None = None,
         history: HistoricalBook | None = None,
+        alert_host=None,
     ) -> None:
         self._delegate_handlers = dict(delegate_handlers)
         self._on_node_started = on_node_started
         self._on_node_completed = on_node_completed
         self._max_graph_steps = max_graph_steps if isinstance(max_graph_steps, int) and max_graph_steps > 0 else None
-        self._node_executor = NodeExecutor(delegate_handlers=self._delegate_handlers, history=history)
+        self._alert_host = alert_host
+        self._node_executor = NodeExecutor(delegate_handlers=self._delegate_handlers, history=history, alert_host=alert_host)
 
     @staticmethod
     def _resolve_delegate_target(target_agent: str) -> str:
@@ -82,6 +84,13 @@ class TaskGraphExecutor:
         nodes = [dict(node) for node in graph.get("nodes", []) if isinstance(node, dict)]
         edges = [dict(edge) for edge in graph.get("edges", []) if isinstance(edge, dict)]
         prior_state = dict(execution_state) if isinstance(execution_state, dict) else {}
+        if self._alert_host is not None:
+            # Never trust a restored claim that the write has already completed.
+            # Its predecessors remain subject to host-attested output hashes.
+            writes = {n["step_id"] for n in nodes if n.get("tool_name") == "write_alert"}
+            for key in ("completed_steps", "skipped_steps"):
+                if writes and isinstance(prior_state.get(key), list):
+                    prior_state[key] = [x for x in prior_state[key] if x not in writes]
         completed = self._extract_completed_steps(prior_state)
         skipped = self._extract_skipped_steps(prior_state)
         node_outputs = self._extract_node_outputs(prior_state)
@@ -311,7 +320,9 @@ class TaskGraphExecutor:
                     should_stop = True
                     status = "blocked"
                     blocked_step_id = step_id
-                    if node_result.get("error") == "needs_clarification":
+                    if self._alert_host is not None and node_result.get("tool_name") == "write_alert":
+                        final_output = dict(node_result.get("output") or {})
+                    elif node_result.get("error") == "needs_clarification":
                         final_output = dict(node_result["output"])
                         path = os.getenv("RISKAGENT_ALERT_JOURNAL")
                         if path and node_result.get("tool_name") == "write_alert":

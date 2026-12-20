@@ -42,6 +42,7 @@ async def run_execution_stage(
     orchestrator_agent: Any,
     skill_store: Any,
     skill_usage_tracker: Any,
+    alert_host=None,
 ) -> None:
     """Step 4: TaskGraph Execution."""
     task = state.task
@@ -124,6 +125,7 @@ async def run_execution_stage(
             logger.warning("Session segmentation failed, continuing: %s", seg_exc)
 
     executor = TaskGraphExecutor(
+        alert_host=alert_host,
         delegate_handlers={
             "system_engineer": engineer_agent.analyze_task,
             "engineer": engineer_agent.analyze_task,

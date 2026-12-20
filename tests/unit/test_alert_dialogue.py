@@ -375,3 +375,144 @@ def test_ticket_restart_preserves_command_and_observes_commit(tmp_path, monkeypa
     assert not host(None).reconcile(**dict(ticket, owner="other")).get("verified")
     saved[status["alert_id"]]["breach_amount"] = 999
     assert not host(None).reconcile(**ticket)["verified"]
+
+
+def test_event_directory_binds_time_owner_source_and_evidence(tmp_path):
+    from dataclasses import replace
+    from threading import RLock
+    from riskagent_backend.orchestration.alert_context import (
+        EventContext,
+        EventSessions,
+        evidence_digest,
+        Session,
+    )
+
+    now = int(time.time())
+    key = ("owner", "task", "alert")
+    day = "2025-02-01"
+    session = Session(
+        "user", "请写入告警", now + 400, frozenset({"FX", "EQ"}), book("FX", "EQ"), ()
+    )
+    event = EventContext(
+        "limits",
+        "evt-1",
+        session.subject,
+        *key,
+        now - 1,
+        now + 60,
+        False,
+        "FX",
+        "abs_delta",
+        day,
+        evidence_digest(session.book, "FX", day),
+    )
+    entries = (event,)
+    directory = EventSessions("limits", lambda *_: session, lambda *_: entries)
+    assert directory(*key).fields == dict(desk="FX", as_of=day, metric_name="abs_delta")
+    assert directory(*key).expires == event.expires
+    for change in (
+        dict(subject="other"),
+        dict(issuer="other"),
+        dict(step_id="other"),
+        dict(task_id="other"),
+        dict(owner="other"),
+        dict(event_id=""),
+        dict(expires=now),
+        dict(issued_at=now + 4),
+        dict(revoked=True),
+        dict(as_of="current"),
+        dict(metric_name="net_delta"),
+        dict(desk="PRIVATE"),
+        dict(evidence_digest="other"),
+        dict(expires=float("inf")),
+    ):
+        entries = (replace(event, **change),)
+        assert directory(*key) is None
+    for entries in ((), (event, replace(event, event_id="evt-2"))):
+        assert directory(*key) is None
+    entries = (event,)
+    for change in (
+        dict(fields={"desk": "EQ"}),
+        dict(book=book("FX", limit=8)),
+        dict(desks=frozenset({"EQ"})),
+    ):
+        assert (
+            replace(directory, authenticate=lambda *_: replace(session, **change))(*key)
+            is None
+        )
+
+    host = directory.host(
+        tmp_path / "ledger", review=lambda _: None, dispatch_guard=RLock
+    )
+    task = dict(
+        task_id="task", session_id="owner", payload=dict(content=session.instruction)
+    )
+    task["payload"]["context"] = {"desk": "EQ"}
+    assert host.execute(task, "alert", {})["decision"] == "context_conflict"
+    del task["payload"]["context"]
+    held = host.execute(task, "alert", {})
+    assert held["decision"] == "awaiting_approval"
+    assert held["sources"] == dict.fromkeys(
+        ("desk", "as_of", "metric_name"), "event:limits"
+    )
+    session = replace(session, instruction="请恢复任务并写入告警")
+    task["payload"]["content"] = session.instruction
+    entries = (replace(event, event_id="replacement"),)
+    assert host.execute(task, "alert", {})["decision"] == "stale_or_replayed"
+
+
+def test_event_revocation_prevents_dispatch_and_stale_time(tmp_path):
+    from dataclasses import replace
+    from threading import RLock
+    from riskagent_backend.orchestration.alert_context import (
+        EventContext,
+        EventSessions,
+        evidence_digest,
+        Session,
+    )
+    from riskagent_backend.orchestration.alert_host import Review
+
+    now = int(time.time())
+    key = ("owner", "task", "alert")
+    day = "2025-02-01"
+    op = Operator("reviewer", frozenset({"FX"}), now + 600, b"o" * 32)
+    session = Session(
+        "analyst", "请核实后写入告警", now + 600, op.desks, book("FX"), (op,)
+    )
+    grant = EventContext(
+        "limits",
+        "e",
+        session.subject,
+        *key,
+        now,
+        now + 600,
+        False,
+        "FX",
+        "abs_delta",
+        day,
+        evidence_digest(session.book, "FX", day),
+    )
+    directory = EventSessions("limits", lambda *_: session, lambda *_: (grant,))
+    for text in ("请写入当前告警", "请写入 Gamma 告警", "请写入净 Delta 告警"):
+        assert (
+            replace(
+                directory, authenticate=lambda *_: replace(session, instruction=text)
+            )(*key)
+            is None
+        )
+    lock = RLock()
+
+    def reviewer(app):
+        nonlocal grant
+        with lock:
+            grant = replace(grant, revoked=True)
+        return Review(app["digest"], True, op.credential)
+
+    host = directory.host(
+        tmp_path / "ledger", review=reviewer, dispatch_guard=lambda: lock
+    )
+    task = dict(
+        task_id="task", session_id="owner", payload=dict(content=session.instruction)
+    )
+    assert host.execute(task, "alert", {})["decision"] == "revoked"
+    assert host.execute(task, "alert", {})["decision"] == "denied"

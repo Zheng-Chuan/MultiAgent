@@ -1,0 +1,120 @@
+"""Resolve one authorized historical event for a server-owned alert ticket.
+
+The adapter receives an authenticated session and an independent, issuer-scoped
+event store. Both must be read from trusted services, never extracted from model
+output or a request body. Revocation writers use the same dispatch guard.
+"""
+
+from dataclasses import asdict, dataclass, replace
+import re
+from time import time
+from typing import Callable
+
+from riskagent_backend.orchestration.alert_host import AlertHost, Session
+from riskagent_backend.services.alert_preflight import HistoricalBook, fingerprint
+
+
+@dataclass(frozen=True)
+class EventContext:
+    issuer: str
+    event_id: str
+    subject: str
+    owner: str
+    task_id: str
+    step_id: str
+    issued_at: int
+    expires: int
+    revoked: bool
+    desk: str
+    metric_name: str
+    as_of: str
+    evidence_digest: str
+
+
+def evidence_digest(book: HistoricalBook, desk: str, day: str) -> str:
+    """Bind the unique effective policy and the snapshot, including the rows."""
+    rows, _, rule, snapshot_id = book.lookup(desk, day)
+    return fingerprint([desk, day, snapshot_id, rows, rule])
+
+
+@dataclass(frozen=True)
+class EventSessions:
+    issuer: str
+    authenticate: Callable[[str, str, str], Session | None]
+    lookup: Callable[[str, str, str], tuple[EventContext, ...]]
+
+    def __call__(self, owner: str, task_id: str, step_id: str) -> Session | None:
+        key = (owner, task_id, step_id)
+        if not all(type(x) is str and x.strip() for x in (*key, self.issuer)):
+            return None
+        session = self.authenticate(*key)
+        now = time()
+        if (
+            not session
+            or type(session.expires) is not int
+            or session.expires <= now
+            or not session.subject.strip()
+            or not session.instruction.strip()
+        ):
+            return None
+        # A historical event cannot resolve a relative time or a different risk type.
+        if re.search(
+            r"当前|今天|昨日|昨天|实时|今日|最新|明天|现在|净敞口|净德尔塔|净\s*delta"
+            r"|\b(?:now|today|current|latest|yesterday|vega|gamma|theta|rho|net[ _-]?delta)\b",
+            session.instruction,
+            re.I,
+        ):
+            return None
+        # Neither request fields nor iteration order can choose between events.
+        records = self.lookup(*key)
+        if not records or len(records) != 1:
+            return None
+        event = records[0]
+        if not isinstance(event, EventContext) or not all(
+            type(x) is str and x.strip() and x == x.strip()
+            for x in (event.event_id, event.desk, event.as_of)
+        ):
+            return None
+        if (
+            event.issuer != self.issuer
+            or (event.owner, event.task_id, event.step_id) != key
+            or event.subject != session.subject
+            or event.revoked is not False
+            or type(event.issued_at) is not int
+            or type(event.expires) is not int
+            or not 0 < event.issued_at <= now < event.expires
+            or event.desk not in session.desks
+            or event.metric_name != "abs_delta"
+        ):
+            return None
+        fields = dict(desk=event.desk, as_of=event.as_of, metric_name=event.metric_name)
+        if any(fields.get(k) != v for k, v in session.fields.items()):
+            return None
+        try:
+            digest = evidence_digest(session.book, event.desk, event.as_of)
+        except (
+            KeyError,
+            IndexError,
+            AttributeError,
+            ValueError,
+            TypeError,
+            ArithmeticError,
+        ):
+            return None
+        if not digest or digest != event.evidence_digest:
+            return None
+        # The host compares this version again after approval under the lock.
+        # A replacement event is not equivalent even if it names the same desk.
+        return replace(
+            session,
+            expires=min(session.expires, event.expires),
+            fields=fields,
+            revision=fingerprint([session.revision, asdict(event)]),
+            field_source="event:" + self.issuer,
+        )
+
+    def host(self, path, *, review, dispatch_guard):
+        """Require a host-supplied revocation fence at the integration boundary."""
+        if not callable(dispatch_guard):
+            raise ValueError("dispatch guard is required")
+        return AlertHost(path, load=self, review=review, dispatch_guard=dispatch_guard)

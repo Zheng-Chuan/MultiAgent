@@ -38,6 +38,7 @@ class Session:
     parent_digests: dict[str, str] = field(default_factory=dict)
     fields: dict[str, str] = field(default_factory=dict)
     revision: str = ""
+    field_source: str = "service"
 
 
 @dataclass(frozen=True)
@@ -194,6 +195,9 @@ class AlertHost:
         fields = {**auth.fields, **{k: ctx[k] for k in FIELDS if k in ctx}}
         dialogue = AlertDialogue(task_id=task_id, goal=goal, desks=auth.desks)
         proposal = dialogue.turn(book=auth.book, fields=fields)
+        for field_name in auth.fields:
+            if field_name in proposal.get("sources", {}):
+                proposal["sources"][field_name] = auth.field_source
         if proposal["decision"] != "awaiting_approval":
             return proposal
         # An explicit desk/date in prose must never silently drift to a

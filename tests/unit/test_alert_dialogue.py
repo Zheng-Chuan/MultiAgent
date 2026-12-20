@@ -96,3 +96,57 @@ def test_lost_receipt_and_read_fault(monkeypatch):
     monkeypatch.setattr(ad.alerts_repository, "get_alert_by_id", lambda _: saved)
     assert review(d, r, b)["decision"] == "completed"
     assert review(d, r, b)["decision"] == "replayed"
+
+
+def test_graph_checkpoint_reopens_and_seals_denial(tmp_path, monkeypatch):
+    import asyncio
+    import pytest
+    from riskagent_backend.orchestration.alert_continuation import AlertJournal
+    from riskagent_backend.orchestration.task_graph_executor import TaskGraphExecutor
+
+    path = tmp_path / "workflow.sqlite3"
+    monkeypatch.setenv("RISKAGENT_ALERT_JOURNAL", str(path))
+    task = dict(task_id="t", session_id="s", payload={"content": "请核实后写入告警"})
+    result = asyncio.run(
+        TaskGraphExecutor(delegate_handlers={}).execute(
+            task=task,
+            task_graph=dict(
+                schema_version="task_graph.v1",
+                nodes=[
+                    dict(
+                        step_id="alert",
+                        kind="tool_call",
+                        tool_name="write_alert",
+                        target_agent="manager",
+                        reason="write",
+                        status="pending",
+                        params={},
+                    )
+                ],
+                edges=[],
+            ),
+        )
+    )
+    token = result["final_output"]["continuation_id"]
+    assert result["status"] == "blocked"
+    with pytest.raises(PermissionError):
+        AlertJournal(path).inspect(token, owner="other")
+    args = dict(
+        owner="s", goal="write", desks=frozenset({"FX", "EQ"}), book=book("FX", "EQ")
+    )
+    first = AlertJournal(path).resume(token, fields={}, **args)
+    assert first["missing_fields"] == ["desk"] and not first["write_verified"]
+    r = AlertJournal(path).resume(token, fields={"desk": "FX"}, **args)
+    assert r["decision"] == "awaiting_approval"
+    review = dict(operators=[], credential=b"", approved=False, digest=r["digest"])
+    denied = AlertJournal(path).resume(token, review=review, **args)
+    assert denied["decision"] == "rejected" and not denied["write_verified"]
+    assert AlertJournal(path).resume(
+        token, review={**review, "approved": True}, **args
+    )["closed"]
+    expired = AlertJournal(path).pause(
+        task=task, step_id="s1", missing=["desk"], completed=[], receipts=[], ttl=-1
+    )
+    assert (
+        AlertJournal(path).resume(expired, fields={}, **args)["decision"] == "expired"
+    )

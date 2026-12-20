@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from ast import literal_eval
 from collections.abc import Mapping
@@ -312,6 +313,16 @@ class TaskGraphExecutor:
                     blocked_step_id = step_id
                     if node_result.get("error") == "needs_clarification":
                         final_output = dict(node_result["output"])
+                        path = os.getenv("RISKAGENT_ALERT_JOURNAL")
+                        if path and node_result.get("tool_name") == "write_alert":
+                            from .alert_continuation import AlertJournal
+                            token = AlertJournal(path).pause(
+                                task=task, step_id=step_id, missing=final_output.get("missing_fields", []),
+                                completed=completed, receipts=receipts,
+                            )
+                            if token:
+                                final_output["continuation_id"] = token
+                                final_output["task_graph_completed"] = False
                     if isinstance(node_result.get("output"), dict):
                         node_outputs[step_id] = node_result["output"]
                     err = node_result.get("error")

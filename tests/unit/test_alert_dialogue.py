@@ -300,3 +300,78 @@ def test_service_executes_only_fresh_scoped_and_attested_graph(tmp_path, monkeyp
     ), result
     assert result["receipts"][0]["ok"] and len(saved) == 1
     assert run()["final_output"]["decision"] == "stale_or_replayed"
+
+
+def test_ticket_restart_preserves_command_and_observes_commit(tmp_path, monkeypatch):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+    from contextlib import contextmanager
+    from riskagent_backend.orchestration.backend_workflow import run_alert_ticket
+    from riskagent_backend.orchestration.alert_host import Session, Review, AlertHost
+
+    op = Operator("independent", frozenset({"FX"}), int(time.time()) + 60, b"p" * 32)
+    active = Session(
+        "owner",
+        "请核实后写入预警",
+        op.expires,
+        op.desks,
+        book("FX"),
+        (op,),
+        revision="v1",
+    )
+    ticket = dict(owner="user", task_id="original", step_id="alert")
+    saved = {}
+    guarded = []
+
+    @contextmanager
+    def guard():
+        guarded.append(True)
+        try:
+            yield
+        finally:
+            guarded.pop()
+
+    def host(review):
+        return AlertHost(
+            tmp_path / "ledger",
+            load=lambda o, t, s: active if o == "user" else None,
+            review=review,
+            dispatch_guard=guard,
+        )
+
+    def issue(cb):
+        return asyncio.run(run_alert_ticket(host=host(cb), **ticket))["final_output"]
+
+    paused = issue(lambda _: None)
+    assert paused["decision"] == "awaiting_approval"
+    active = replace(active, instruction="请恢复执行并完成预警写入", revision="v2")
+    assert issue(lambda _: None)["decision"] == "stale_or_replayed"
+    active = replace(active, revision="v1")
+    calls = []
+
+    def approve(app):
+        calls.append(app)
+        return Review(app["digest"], True, op.credential)
+
+    def crash_after_commit(cmd, **kwargs):
+        assert guarded
+        alert = cmd["params"]["alert"]
+        saved[alert["alert_id"]] = alert
+        raise RuntimeError("worker lost after commit")
+
+    monkeypatch.setattr(ad.tool_executor, "execute_agent_command", crash_after_commit)
+    monkeypatch.setattr(ad.alerts_repository, "get_alert_by_id", saved.get)
+    with ThreadPoolExecutor(2) as workers:
+        list(workers.map(issue, [approve, approve]))
+    assert len(calls) == len(saved) == 1
+    assert calls[0]["command_id"] == paused["command_id"]
+    assert calls[0]["digest"] == paused["digest"]
+    assert calls[0]["original_request"] == "请核实后写入预警"
+    status = host(None).reconcile(**ticket)
+    assert status["state"] == "dispatching" and status["verified"]
+    assert host(None).reconcile(**ticket)["state"] == "observed"
+    assert issue(approve)["decision"] == "stale_or_replayed"
+    assert not host(None).reconcile(**dict(ticket, owner="other")).get("verified")
+    saved[status["alert_id"]]["breach_amount"] = 999
+    assert not host(None).reconcile(**ticket)["verified"]

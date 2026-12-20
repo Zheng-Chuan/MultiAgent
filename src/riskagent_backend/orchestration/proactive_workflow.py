@@ -618,7 +618,7 @@ class ProactiveBackEndWorkflow:
 _proactive_workflow: Optional[ProactiveBackEndWorkflow] = None
 
 
-async def run_proactive_workflow(*, task: dict[str, Any]) -> dict[str, Any]:
+async def run_proactive_workflow(*, task: dict[str, Any], alert_host=None) -> dict[str, Any]:
     """运行统一主动工作流并补充最小观测字段."""
     inc_counter("orchestrator_runs_total")
     start_time = time.time()
@@ -627,8 +627,12 @@ async def run_proactive_workflow(*, task: dict[str, Any]) -> dict[str, Any]:
     logger.info("Starting proactive multi-agent orchestration for task: %s", task.get('task_id') or run_id)
 
     try:
-        reset_proactive_workflow()
-        workflow = get_proactive_workflow()
+        if alert_host is None:
+            reset_proactive_workflow()
+            workflow = get_proactive_workflow()
+        else:
+            # Never cache an authenticated dependency in process-global state.
+            workflow = ProactiveBackEndWorkflow(alert_host=alert_host)
         result = await workflow.run(task)
 
         out = build_workflow_output(

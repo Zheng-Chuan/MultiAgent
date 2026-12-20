@@ -7,10 +7,11 @@ is the human approval endpoint, independent from requester authentication.
 All workers for a deployment must share the same private local ledger.
 """
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
+import json
 import re
 import sqlite3
 import time
@@ -18,7 +19,11 @@ from typing import Callable
 
 from riskagent_backend.orchestration.alert_continuation import requested_goal
 from riskagent_backend.services.alert_dialogue import AlertDialogue, FIELDS
-from riskagent_backend.services.alert_preflight import HistoricalBook, fingerprint
+from riskagent_backend.services.alert_preflight import (
+    HistoricalBook,
+    fingerprint,
+    binding,
+)
 from riskagent_backend.services.reviewed_alerts import Operator
 
 
@@ -32,6 +37,7 @@ class Session:
     operators: tuple[Operator, ...]
     parent_digests: dict[str, str] = field(default_factory=dict)
     fields: dict[str, str] = field(default_factory=dict)
+    revision: str = ""
 
 
 @dataclass(frozen=True)
@@ -52,39 +58,110 @@ class AlertHost:
         *,
         load: Callable[[str, str, str], Session | None],
         review: Callable[[dict], Review | None],
+        dispatch_guard=nullcontext,
     ):
         if not path.is_absolute() or path.is_symlink():
             raise ValueError("expected a private absolute path")
         path.touch(mode=0o600, exist_ok=True)
         self.path, self.load, self.review = path, load, review
+        # Service adapters may lock their authorization records here. Every
+        # revocation writer must participate in the same locking protocol.
+        self.dispatch_guard = dispatch_guard
         with closing(sqlite3.connect(path)) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS requests (task TEXT PRIMARY KEY, binding TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL)"
             )
 
-    def _claim(self, task_id, binding, resume, expires):
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS frozen (task TEXT PRIMARY KEY, snapshot TEXT NOT NULL)"
+            )
+
+    def _claim(self, task_id, key, resume, expires, snapshot):
+        # One winner across processes, including after reconnect. An old
+        # ledger entry without the original command is never reconstructed.
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if resume:
-                return (
-                    db.execute(
-                        "UPDATE requests SET state='claimed' WHERE task=? AND binding=? AND state='waiting' AND expires>?",
-                        (task_id, binding, time.time()),
-                    ).rowcount
-                    == 1
-                )
-            return (
+                row = db.execute(
+                    "SELECT frozen.snapshot,requests.expires FROM requests JOIN frozen USING(task) WHERE task=? AND binding=? AND state='waiting' AND expires>?",
+                    (task_id, key, time.time()),
+                ).fetchone()
+                if not row:
+                    return None
                 db.execute(
-                    "INSERT OR IGNORE INTO requests VALUES (?,?,'claimed',?)",
-                    (task_id, binding, expires),
-                ).rowcount
-                == 1
+                    "UPDATE requests SET state='claimed' WHERE task=?", (task_id,)
+                )
+                return json.loads(row[0]), min(expires, row[1])
+            if not db.execute(
+                "INSERT OR IGNORE INTO requests VALUES (?,?,'claimed',?)",
+                (task_id, key, expires),
+            ).rowcount:
+                return None
+            db.execute(
+                "INSERT INTO frozen VALUES (?,?)",
+                (task_id, json.dumps(snapshot, allow_nan=False)),
             )
+            return snapshot, expires
+
+    def reconcile(self, *, owner, task_id, step_id):
+        """Observe a committed row after worker loss. Never approve or resend."""
+        from riskagent_backend.data_access import alerts_repository
+        from riskagent_backend.data_access.errors import DataAccessError
+
+        with self.dispatch_guard():
+            auth = self.load(owner, task_id, step_id)
+            with closing(sqlite3.connect(self.path)) as db:
+                row = db.execute(
+                    "SELECT requests.state,frozen.snapshot FROM requests JOIN frozen USING(task) WHERE task=?",
+                    (task_id,),
+                ).fetchone()
+            if not row or not auth or auth.expires <= time.time():
+                return blocked("denied")
+            state, raw = row
+            frozen = json.loads(raw)
+            alert = frozen["pending"][1]["params"]["alert"]
+            if (
+                frozen["principal"] != fingerprint([owner, auth.subject, step_id])
+                or alert["desk"] not in auth.desks
+            ):
+                return blocked("denied")
+            result = dict(
+                state=state,
+                verified=False,
+                command_id=frozen["pending"][1]["command_id"],
+            )
+            if state not in {
+                "dispatching",
+                "verification_failed",
+                "completed",
+                "replayed",
+                "observed",
+            }:
+                return dict(result, decision=state)
+            try:
+                saved = alerts_repository.get_alert_by_id(alert["alert_id"])
+                if not saved:
+                    return dict(result, decision="not_observed")
+                alerts_repository._verify_replay(saved, alert, True)
+            except (ValueError, DataAccessError, ConnectionError, TimeoutError):
+                return dict(result, decision="verification_failed")
+            # Readback establishes the business state only. Do not fabricate
+            # an execution receipt or count a recovered row as another write.
+            if state in {"dispatching", "verification_failed"}:
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute(
+                        "UPDATE requests SET state='observed' WHERE task=? AND state=?",
+                        (task_id, state),
+                    )
+            result.update(
+                decision="observed", verified=True, alert_id=alert["alert_id"]
+            )
+            return result
 
     def _seal(self, task_id, state):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute(
-                "UPDATE requests SET state=? WHERE task=? AND state='claimed'",
+                "UPDATE requests SET state=? WHERE task=? AND state IN ('claimed','dispatching')",
                 (state, task_id),
             )
 
@@ -155,13 +232,33 @@ class AlertHost:
                 auth.subject,
                 step_id,
                 auth.parent_digests,
+                auth.revision,
                 proposal["alert"],
                 proposal["evidence"],
             ]
         )
         expiry = min(auth.expires, int(time.time()) + 900)
-        if not self._claim(task_id, key, goal == "resume", expiry):
+        claim = self._claim(
+            task_id,
+            key,
+            goal == "resume",
+            expiry,
+            dict(
+                pending=dialogue._pending,
+                principal=fingerprint([owner, auth.subject, step_id]),
+                instruction=instruction,
+            ),
+        )
+        if not claim:
             return blocked("stale_or_replayed")
+        frozen, expiry = claim
+        dialogue._pending = frozen["pending"]
+        command = dialogue._pending[1]
+        proposal.update(
+            digest=binding(command["params"]),
+            command_id=command["command_id"],
+            original_request=frozen["instruction"],
+        )
         answer = self.review(
             deepcopy(
                 dict(
@@ -175,36 +272,39 @@ class AlertHost:
         if answer is None:
             self._seal(task_id, "waiting")
             return proposal
-        current = self.load(owner, task_id, step_id)
-        if (
-            (cancelled is not None and cancelled.is_set())
-            or time.time() >= expiry
-            or not current
-            or current.expires <= time.time()
-            or current.subject != auth.subject
-            or current.instruction != instruction
-            or current.parent_digests != auth.parent_digests
-            or current.fields != auth.fields
-            or current.desks != auth.desks
-            or current.book != auth.book
-        ):
-            self._seal(task_id, "revoked")
-            return blocked("revoked")
-        operators = tuple(
-            op for op in current.operators if op.subject != current.subject
-        )
-        result = dialogue.review(
-            book=current.book,
-            operators=operators,
-            credential=answer.credential,
-            approved=answer.approved,
-            digest=answer.digest,
-        )
-        self._seal(task_id, result["decision"])
-        return dict(
-            result,
-            evidence=proposal["evidence"],
-            summary=proposal["summary"],
-            sources=proposal["sources"],
-            receipt=dialogue.receipt,
-        )
+        with self.dispatch_guard():
+            current = self.load(owner, task_id, step_id)
+            if (
+                (cancelled is not None and cancelled.is_set())
+                or time.time() >= expiry
+                or not current
+                or current.expires <= time.time()
+                or current.subject != auth.subject
+                or current.instruction != instruction
+                or current.parent_digests != auth.parent_digests
+                or current.fields != auth.fields
+                or current.desks != auth.desks
+                or current.revision != auth.revision
+                or current.book != auth.book
+            ):
+                self._seal(task_id, "revoked")
+                return blocked("revoked")
+            operators = tuple(
+                op for op in current.operators if op.subject != current.subject
+            )
+            result = dialogue.review(
+                book=current.book,
+                operators=operators,
+                credential=answer.credential,
+                approved=answer.approved,
+                digest=answer.digest,
+                before_dispatch=lambda: self._seal(task_id, "dispatching"),
+            )
+            self._seal(task_id, result["decision"])
+            return dict(
+                result,
+                evidence=proposal["evidence"],
+                summary=proposal["summary"],
+                sources=proposal["sources"],
+                receipt=dialogue.receipt,
+            )

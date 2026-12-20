@@ -138,7 +138,7 @@ class AlertDialogue:
                 summary=alert["message"],
             )
 
-    def review(self, *, book, operators, credential, approved, digest):
+    def review(self, *, book, operators, credential, approved, digest, before_dispatch=None):
         with self._lock:
             if self._goal in {"request", "explain"}:
                 return self._result("read_only_goal")
@@ -161,6 +161,8 @@ class AlertDialogue:
             except PermissionError:
                 self._pending = None
                 return self._result("rejected")
+            if before_dispatch is not None:
+                before_dispatch()
             alert = cmd["params"]["alert"]
             try:
                 receipt = tool_executor.execute_agent_command(

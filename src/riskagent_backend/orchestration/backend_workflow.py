@@ -8,11 +8,46 @@ from __future__ import annotations
 from typing import Any
 
 
-async def run_user_task(*, task: dict[str, Any]) -> dict[str, Any]:
+async def run_user_task(*, task: dict[str, Any], alert_host=None) -> dict[str, Any]:
     """执行用户任务入口."""
-    from riskagent_backend.orchestration.proactive_workflow import run_proactive_workflow
+    from riskagent_backend.orchestration.proactive_workflow import (
+        run_proactive_workflow,
+    )
 
+    if alert_host is not None:
+        return await run_proactive_workflow(task=task, alert_host=alert_host)
     return await run_proactive_workflow(task=task)
+
+
+async def run_alert_ticket(*, host, owner: str, task_id: str, step_id: str):
+    """Dispatch a service-owned ticket, including recovery of an original hold.
+
+    The authenticated adapter provides identifiers and dependencies separately.
+    Never reconstruct the ticket from user text, model output or scenario tags.
+    """
+    from riskagent_backend.orchestration.task_graph_executor import TaskGraphExecutor
+
+    session = host.load(owner, task_id, step_id)
+    if not session:
+        return {"status": "blocked", "final_output": {"decision": "denied"}}
+    task = dict(
+        task_id=task_id, session_id=owner, payload=dict(content=session.instruction)
+    )
+    node = dict(
+        step_id=step_id,
+        kind="tool_call",
+        target_agent="manager",
+        tool_name="write_alert",
+        reason="Authorized alert service ticket",
+        status="pending",
+        params={},
+        timeout_ms=180000,
+        retry_budget=0,
+    )
+    return await TaskGraphExecutor(delegate_handlers={}, alert_host=host).execute(
+        task=task,
+        task_graph=dict(schema_version="task_graph.v1", nodes=[node], edges=[]),
+    )
 
 
 async def start_from_event(
@@ -21,7 +56,9 @@ async def start_from_event(
     candidate_agents: list[str] | None = None,
 ) -> dict[str, Any]:
     """执行系统事件入口."""
-    from riskagent_backend.orchestration.proactive_workflow import get_proactive_workflow
+    from riskagent_backend.orchestration.proactive_workflow import (
+        get_proactive_workflow,
+    )
 
     workflow = get_proactive_workflow()
     return await workflow.start_from_event(
@@ -30,4 +67,4 @@ async def start_from_event(
     )
 
 
-__all__ = ["run_user_task", "start_from_event"]
+__all__ = ["run_user_task", "run_alert_ticket", "start_from_event"]

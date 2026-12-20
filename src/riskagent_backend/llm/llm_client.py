@@ -259,6 +259,10 @@ class LlmClient:
                     from riskagent_backend.observability.otel_genai import record_llm_span
 
                     cached_usage = cached_response.get("usage") if isinstance(cached_response, dict) else {}
+                    from riskagent_backend.llm.call_audit import capture
+                    data_usage=cached_usage or {}
+                    capture(used_model,agent_name,stage,data_usage.get("prompt_tokens"),data_usage.get("completion_tokens"),
+                            data_usage.get("total_tokens"),0.0,True)
                     record_llm_span(
                         model=used_model,
                         response_model=str(cached_response.get("model") or used_model) if isinstance(cached_response, dict) else used_model,
@@ -401,13 +405,15 @@ class LlmClient:
                                 model=used_model,
                                 prompt_tokens=prompt_toks,
                                 completion_tokens=completion_toks,
-                                total_tokens=usage.get("total_tokens", 0),
+                                total_tokens=usage.get("total_tokens", prompt_toks + completion_toks),
                                 latency_ms=_elapsed_ms,
                                 cached=False,
                                 agent_name=agent_name,
                                 stage=stage,
                             )
                         else:
+                            from riskagent_backend.llm.call_audit import capture
+                            capture(used_model, agent_name, stage, None, None, None, _elapsed_ms)
                             logger.warning(
                                 "LLM response missing usage field",
                                 extra={"model": used_model, "status": resp.status},
@@ -662,6 +668,8 @@ class LlmClient:
                                 stage=stage,
                             )
                         else:
+                            from riskagent_backend.llm.call_audit import capture
+                            capture(used_model, agent_name, stage, None, None, None, _elapsed_ms)
                             logger.warning(
                                 "Embedding response missing usage field",
                                 extra={"model": used_model, "status": resp.status},

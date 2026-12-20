@@ -546,6 +546,8 @@ def record_token_usage(
     stage: str = "",
 ) -> None:
     """便捷函数 - 记录一次 LLM token 用量."""
+    from riskagent_backend.llm.call_audit import capture
+    capture(model,agent_name,stage,prompt_tokens,completion_tokens,total_tokens,latency_ms,cached)
     get_token_tracker().record(
         model=model,
         prompt_tokens=prompt_tokens,

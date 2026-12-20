@@ -977,6 +977,12 @@ class BaseProactiveAgent:
                 )
                 react_steps.append(step)
 
+                # The parent graph owns multi-step acquisition. A timed analysis node
+                # may supplement its assigned evidence with one governed read. A failed
+                # read consumes that slot too. Preserve the receipt for the report.
+                if "assignment" in scratch and action_type == "tool_call":
+                    scratch["supplement_failed"] = observation.get("status") != "completed"
+                    break
                 if await self._should_terminate(task, react_steps):
                     logger.debug("[%s] ReAct terminated at %s", self._name, step_id)
                     break
@@ -989,8 +995,11 @@ class BaseProactiveAgent:
             else:
                 final_output = await _run_react_loop()
 
+            verified = not scratch.get("supplement_failed", False)
+            if not verified:
+                final_output = {**final_output, "error": "supplemental_read_failed"}
             result = ProactiveAgentResult(
-                ok=True,
+                ok=verified,
                 output=final_output,
                 meta={"receipts": list(scratch["receipts"])} if scratch.get("receipts") else None,
                 react_steps=react_steps,
@@ -999,7 +1008,8 @@ class BaseProactiveAgent:
             )
 
             self._last_task_result = result
-            inc_counter(f"proactive_agent_{self._name}_runs_success")
+            outcome = "success" if verified else "error"
+            inc_counter(f"proactive_agent_{self._name}_runs_{outcome}")
 
             latency_ms = (time.time() - start_time) * 1000
             observe_ms(f"proactive_agent_{self._name}_latency_ms", latency_ms)
@@ -1245,7 +1255,7 @@ class BaseProactiveAgent:
             allowed = delegated_reads(self._name)
             prompt = (
                 f"Role {self._name}. Permitted reads {allowed}. "
-                "Use only a missing observation needed for the assignment. "
+                "At most one supplemental read is available. Request only the most important missing fact. "
                 "Finalize if the next step is analysis or requires user clarification.\n"
                 f"Task {wrap_untrusted_data(task, source='task')}\n"
                 f"Assignment {assignment}\nHistory {self._format_history(history)}"

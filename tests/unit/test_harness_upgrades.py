@@ -684,9 +684,30 @@ async def test_selector_and_report_have_separate_contracts_and_keep_receipts():
     res = await agent.run_with_react(task={"task_id": "bounded"}, context={
         "task_graph_node": {"reason": "risk"}, "worker_budget": {"timeout_s": 2},
     })
-    assert res.ok and len(res.react_steps) == 2
-    assert res.react_steps[-1].action == {}
+    assert res.ok and len(res.react_steps) == 1
     assert res.react_steps[0].observation["command_id"] == "r-1"
-    assert "r-1" in agent._action_agent.ask_json.await_args.kwargs["user_prompt"]
+    agent._action_agent.ask_json.assert_awaited_once()
+    assert agent._generate_final_answer.await_args.args[1][0].observation["command_id"] == "r-1"
     agent._execute_tool_call.assert_awaited_once_with({"tool_name": "query_all_positions", "params": {}})
     agent._generate_final_answer.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_supplemental_read_failure_is_preserved_and_never_looped():
+    from riskagent_backend.proactive_agents.base import BaseProactiveAgent
+
+    agent = BaseProactiveAgent(name="risk_analyst", system_prompt="test", enable_background_monitor=False)
+    agent._action_agent.ask_json = AsyncMock(return_value=MagicMock(ok=True, output={
+        "action_type": "tool_call", "action": {"tool_name": "get_recent_alerts", "params": {"limit": 5}},
+    }))
+    failure = {"status": "failed", "error": "unavailable", "command_id": "alert-read"}
+    agent._execute_tool_call = AsyncMock(return_value=failure)
+    agent._generate_final_answer = AsyncMock(return_value={"report": "insufficient evidence"})
+    res = await agent.run_with_react(task={}, context={
+        "task_graph_node": {"reason": "review"}, "worker_budget": {"max_steps": 5, "timeout_s": 2},
+    })
+    assert not res.ok and res.output["error"] == "supplemental_read_failed"
+    assert res.react_steps[0].observation == failure
+    assert agent._generate_final_answer.await_args.args[1][0].observation == failure
+    agent._action_agent.ask_json.assert_awaited_once()
+    agent._execute_tool_call.assert_awaited_once()

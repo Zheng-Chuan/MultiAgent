@@ -792,7 +792,9 @@ def _should_retry(
     return failure_classification in {"runtime", "timeout", "dependency"}
 
 
-def execute_agent_command(cmd: dict[str, Any]) -> dict[str, Any]:
+def execute_agent_command(
+    cmd: dict[str, Any], *, verified_approval: alert_preflight.VerifiedApproval | None = None
+) -> dict[str, Any]:
     started = time.monotonic()
     ok_cmd, errors = validate_agent_command(cmd)
     params = cmd.get("params") if isinstance(cmd.get("params"), dict) else {}
@@ -979,7 +981,8 @@ def execute_agent_command(cmd: dict[str, Any]) -> dict[str, Any]:
                 artifacts=[], error="needs_clarification", outputs=alert_preflight.clarify(*missing),
                 status="blocked", failure_classification="validation", retry_budget=retry_budget,
             )
-        if params["alert"]["alert_id"].startswith("ev1-") or "alert_evidence" in params:
+        if (params["alert"]["alert_id"].startswith("ev1-") or "alert_evidence" in params
+                or params["alert"]["metric_name"] == "abs_delta"):
             if (not isinstance(params.get("alert_evidence"), dict) or not params["alert_evidence"]
                     or not params.get("idempotency_key") or cmd.get("idempotency_key") != params["idempotency_key"]):
                 return _build_receipt(
@@ -990,7 +993,8 @@ def execute_agent_command(cmd: dict[str, Any]) -> dict[str, Any]:
             approval = params.get("approval") or {}
             if (approval.get("payload_digest") != alert_preflight.binding(params)
                     or approval.get("impact_scope") != ["desk:" + params["alert"]["desk"]]
-                    or not approval.get("actor")):
+                    or not isinstance(verified_approval, alert_preflight.VerifiedApproval)
+                    or not verified_approval.allows(cmd, params, time.time())):
                 return _build_receipt(
                     cmd=cmd, meta=meta, ok=False, latency_ms=0.0, evidence={"reason": "scope_or_payload_changed"},
                     artifacts=[], error="approval_rejected", outputs=None, status="blocked", retry_budget=retry_budget,

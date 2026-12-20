@@ -193,3 +193,9 @@
 - **向量存储**：在 `values-k3s.yaml` 中关闭独立 Chroma StatefulSet（`chroma.enabled=false`），改为 `mcp-server` 挂载本地 2Gi PVC（`/app/data/chroma`）直接持久化 Chroma 索引，节省容器内存与网络开销。
 - **网关与前端联调**：由 Traefik Ingress 接入（配置限流与 BasicAuth），前端独立仓库 `RiskAgent-FrontEnd` 通过 Nginx 反向代理 `/api/*` 并注入后端 Bearer Token。
 - **镜像交付**：CI（`.github/workflows/ci.yml`）在单测通过后推送镜像至 `ghcr.io`；在拉取受限环境可通过本机构建 `linux/amd64` 镜像导入 `k3s containerd`（`imagePullPolicy: IfNotPresent`）。
+
+## 单笔绝对 Delta 告警的可信输入
+
+`TaskGraphExecutor(history=...)` 可由宿主传入 `HistoricalBook`。历史查询只接受唯一的当日头寸快照和匹配交易台、证券、币种、指标、单位的时点限额，生效区间左闭右开。事件证据记录规则编号、规则摘要、起止日、头寸快照标识与内容摘要。缺失、重叠或输入冲突时先澄清。当前时点仍使用既有演示限额，不得用于历史回填。
+
+恢复带证据的命令时，宿主须在审批服务验证操作人并取回已授权的冻结命令，通过 `execute_agent_command(..., verified_approval=...)` 独立传入 `VerifiedApproval`。授权绑定操作人、交易台、运行、命令、载荷摘要和失效时间。不得根据请求中的 actor 或工具参数构造授权。未配置可信审批服务时保持阻断。现有共享 API 令牌无法识别个人。本地测试使用合成授权，未接入生产身份与历史规则服务。

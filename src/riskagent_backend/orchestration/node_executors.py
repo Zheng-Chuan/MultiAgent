@@ -77,7 +77,9 @@ _DELEGATE_TARGET_ALIASES = {
 class NodeExecutor:
     """执行单个 TaskGraph 节点."""
 
-    def __init__(self, *, delegate_handlers: dict[str, DelegateHandler]) -> None:
+    def __init__(self, *, delegate_handlers: dict[str, DelegateHandler],
+                 history: alert_preflight.HistoricalBook | None = None) -> None:
+        self._history = history
         self._delegate_handlers = dict(delegate_handlers)
 
     @staticmethod
@@ -311,7 +313,7 @@ class NodeExecutor:
         if tool_name == "write_alert":
             if str(node.get("target_agent") or meta.owner).strip() != "manager":
                 return {"status": "blocked", "error": "rbac_denied", "failure_classification": "permission"}
-            decision = alert_preflight.prepare(task)
+            decision = alert_preflight.prepare(task, history=self._history)
             if decision["decision"] != "ready":
                 clarify = decision["decision"] == "needs_clarification"
                 return {"status": "blocked" if clarify else "stopped", "output": decision,

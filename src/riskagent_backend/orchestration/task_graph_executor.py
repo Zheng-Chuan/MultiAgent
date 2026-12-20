@@ -22,6 +22,7 @@ from typing import Any, Awaitable, Callable
 
 from riskagent_backend.contracts.task_graph import normalize_task_graph
 from riskagent_backend.orchestration.node_executors import NodeExecutor, receipt_status
+from riskagent_backend.services.alert_preflight import HistoricalBook
 from riskagent_backend.orchestration.tool_executor import execute_agent_command  # noqa: F401
 from riskagent_backend.orchestration.watchdog import resolve_max_graph_steps
 from riskagent_backend.proactive_agents import ProactiveAgentResult
@@ -52,12 +53,13 @@ class TaskGraphExecutor:
         on_node_started: NodeLifecycleHandler | None = None,
         on_node_completed: NodeLifecycleHandler | None = None,
         max_graph_steps: int | None = None,
+        history: HistoricalBook | None = None,
     ) -> None:
         self._delegate_handlers = dict(delegate_handlers)
         self._on_node_started = on_node_started
         self._on_node_completed = on_node_completed
         self._max_graph_steps = max_graph_steps if isinstance(max_graph_steps, int) and max_graph_steps > 0 else None
-        self._node_executor = NodeExecutor(delegate_handlers=self._delegate_handlers)
+        self._node_executor = NodeExecutor(delegate_handlers=self._delegate_handlers, history=history)
 
     @staticmethod
     def _resolve_delegate_target(target_agent: str) -> str:

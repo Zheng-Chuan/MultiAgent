@@ -368,7 +368,9 @@ async def run_planning_stage(
                 len(state.active_task_graph.get("nodes", [])) if isinstance(state.active_task_graph, dict) else 0,
             )
         if isinstance(state.active_task_graph, dict):
+            from riskagent_backend.services.metric_method import route_method
             _ensure_governed_side_effect_step(task=task, plan_output=state.active_task_graph)
+            route_method(task, state.active_task_graph)
             await sync_planned_task_graph(
                 runtime_task_store=runtime_task_store,
                 task_id=task_id,

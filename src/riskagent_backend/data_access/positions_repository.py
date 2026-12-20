@@ -260,6 +260,37 @@ def fetch_total_delta() -> float | None:
                 conn.close()
 
 
+DESK_DELTA_SQL = """
+    SELECT
+        desk,
+        CASE WHEN COUNT(delta)=COUNT(*) THEN SUM(delta) END as desk_delta,
+        COUNT(delta) as delta_count,
+        COUNT(DISTINCT security_id, currency) as factor_count,
+        MIN(security_id) as security_id, MIN(currency) as currency,
+        UTC_TIMESTAMP(6) as observed_at,
+        COUNT(*) as position_count
+    FROM positions
+    GROUP BY desk
+"""
+
+
+def delta_schema() -> dict[str, dict]:
+    """Inspect only metric columns. No account or position rows are exposed."""
+    conn = get_engine().raw_connection()
+    try:
+        with conn.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='positions' "
+                "AND COLUMN_NAME IN ('desk','delta','security_id','currency','position_id')"
+            )
+            return {row["COLUMN_NAME"]: {"type": row["COLUMN_TYPE"], "nullable": row["IS_NULLABLE"] == "YES"} for row in cursor.fetchall()}
+    except pymysql.MySQLError as e:
+        raise map_mysql_error(e, operation="delta_schema") from e
+    finally:
+        conn.close()
+
+
 def fetch_desk_delta_summary() -> list[dict[str, Any]]:
     """
     按 Desk 获取 Delta 汇总.
@@ -273,19 +304,7 @@ def fetch_desk_delta_summary() -> list[dict[str, Any]]:
         conn = get_engine().raw_connection()
         cursor = conn.cursor(pymysql.cursors.DictCursor)
 
-        sql = """
-            SELECT
-                desk,
-                CASE WHEN COUNT(delta)=COUNT(*) THEN SUM(delta) END as desk_delta,
-                COUNT(delta) as delta_count,
-                COUNT(DISTINCT security_id, currency) as factor_count,
-                MIN(security_id) as security_id, MIN(currency) as currency,
-                UTC_TIMESTAMP(6) as observed_at,
-                COUNT(*) as position_count
-            FROM positions
-            GROUP BY desk
-        """
-        cursor.execute(sql)
+        cursor.execute(DESK_DELTA_SQL)
         return cursor.fetchall()
     except pymysql.MySQLError as e:
         raise map_mysql_error(e, operation="fetch_desk_delta_summary") from e

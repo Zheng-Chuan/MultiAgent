@@ -247,6 +247,11 @@ class NodeExecutor:
             final_output = self._build_finalize_output(task=task, node=node, node_outputs=node_outputs)
             return {"status": "completed", "output": final_output, "final_output": final_output, "output_ref": "final_output", "evidence": {"task_graph_step_id": step_id, "fields": ["delegate_outputs"]}, "input_sources": list(final_output.get("sources") or [])}
         if kind == "analyze":
+            from riskagent_backend.services.metric_method import describe_delta, method_requested
+            if node.get("params") == {"metric_method": "delta"} and method_requested(task):
+                report = await asyncio.to_thread(describe_delta)
+                return dict(status="completed", output=report, final_output=report,
+                            evidence=report["method_evidence"], output_ref="final_output")
             return await self._execute_analyze_node(
                 task=task,
                 node=node,

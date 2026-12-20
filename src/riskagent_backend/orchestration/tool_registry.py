@@ -171,3 +171,13 @@ def get_tool_meta(action: str) -> Optional[ToolMeta]:
 def is_side_effect_action(action: str) -> bool:
     meta = get_tool_meta(action)
     return bool(meta is not None and meta.capability == "side_effect")
+
+
+def delegated_reads(role: str) -> tuple[str, ...]:
+    """Only offer a bounded delegate observations owned by its own role."""
+    return tuple(
+        name for name, tool in _TOOL_REGISTRY.items()
+        if tool.owner == role and tool.capability == "read_only"
+        and tool.side_effect_policy is None
+        and (tool.allowed_targets is None or role in tool.allowed_targets)
+    )

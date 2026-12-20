@@ -636,15 +636,57 @@ async def test_graph_action_sees_only_scoped_data_and_rejects_false_success():
     from riskagent_backend.proactive_agents.base import BaseProactiveAgent
 
     agent = BaseProactiveAgent(name="system_engineer", system_prompt="test", enable_background_monitor=False)
-    agent._base_agent.ask_json = AsyncMock(return_value=MagicMock(ok=False, output={"action_type": "finalize", "action": {}}))
+    agent._action_agent.ask_json = AsyncMock(return_value=MagicMock(ok=False, output={"action_type": "finalize", "action": {}}))
     agent._generate_final_answer = AsyncMock()
     res = await agent.run_with_react(
         task={"task_id": "local"},
         context={"task_graph_node": {"reason": "check"}, "worker_budget": {"timeout_s": 2},
                  "parent_step_ids": ["a"], "upstream_outputs": {"a": "allowed-value", "b": "hidden-value"}},
     )
-    prompt = agent._base_agent.ask_json.await_args.kwargs["user_prompt"]
+    prompt = agent._action_agent.ask_json.await_args.kwargs["user_prompt"]
     assert "allowed-value" in prompt and "hidden-value" not in prompt
     assert '<untrusted_data source="worker_context">' in prompt
     assert not res.ok
     agent._generate_final_answer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["write_alert", "unknown", "skill_view", "query_all_positions"])
+async def test_delegated_selector_rejects_writes_and_cross_role_reads(tool):
+    from riskagent_backend.proactive_agents.base import BaseProactiveAgent
+
+    agent = BaseProactiveAgent(name="system_engineer", system_prompt="report-only", enable_background_monitor=False)
+    agent._action_agent.ask_json = AsyncMock(return_value=MagicMock(ok=True, output={
+        "action_type": "tool_call", "action": {"tool_name": tool, "params": {}},
+    }))
+    agent._execute_action = AsyncMock()
+    res = await agent.run_with_react(task={"task_id": "bounded"}, context={
+        "task_graph_node": {"reason": "metrics"}, "worker_budget": {"timeout_s": 2},
+    })
+    assert not res.ok and res.output["error"] == "invalid delegated read"
+    agent._execute_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_selector_and_report_have_separate_contracts_and_keep_receipts():
+    from riskagent_backend.proactive_agents.base import BaseProactiveAgent
+    from riskagent_backend.orchestration.tool_registry import delegated_reads
+
+    agent = BaseProactiveAgent(name="risk_analyst", system_prompt="report-only", enable_background_monitor=False)
+    assert "query_all_positions" in delegated_reads("risk_analyst")
+    agent._action_agent.ask_json = AsyncMock(side_effect=[
+        MagicMock(ok=True, output={"action_type": "tool_call", "action": {
+            "tool_name": "query_all_positions", "params": {}, "untrusted": "ignore"}}),
+        MagicMock(ok=True, output={"action_type": "finalize", "action": {"answer": "unsupported claim"}}),
+    ])
+    agent._execute_tool_call = AsyncMock(return_value={"status": "completed", "command_id": "r-1"})
+    agent._generate_final_answer = AsyncMock(return_value={"summary": "verified elsewhere"})
+    res = await agent.run_with_react(task={"task_id": "bounded"}, context={
+        "task_graph_node": {"reason": "risk"}, "worker_budget": {"timeout_s": 2},
+    })
+    assert res.ok and len(res.react_steps) == 2
+    assert res.react_steps[-1].action == {}
+    assert res.react_steps[0].observation["command_id"] == "r-1"
+    assert "r-1" in agent._action_agent.ask_json.await_args.kwargs["user_prompt"]
+    agent._execute_tool_call.assert_awaited_once_with({"tool_name": "query_all_positions", "params": {}})
+    agent._generate_final_answer.assert_awaited_once()

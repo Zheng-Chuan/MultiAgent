@@ -181,3 +181,17 @@ def delegated_reads(role: str) -> tuple[str, ...]:
         and tool.side_effect_policy is None
         and (tool.allowed_targets is None or role in tool.allowed_targets)
     )
+
+
+def hosted_alert_owner() -> str | None:
+    """Resolve routing only. The authenticated host still owns authorization."""
+    meta = get_tool_meta("write_alert")
+    if (
+        meta is None or meta.action != "write_alert" or meta.capability != "side_effect"
+        or meta.owner != "manager" or meta.allowed_targets != (meta.owner,)
+        or not meta.side_effect_policy
+        or not meta.side_effect_policy.require_approval
+        or not meta.side_effect_policy.require_reason
+    ):
+        return None
+    return meta.owner

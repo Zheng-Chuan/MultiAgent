@@ -412,7 +412,14 @@ def build_workflow_output(
 
     effective_run_id = result.get("run_id") if isinstance(result.get("run_id"), str) and result.get("run_id") else run_id
     effective_status = result.get("status")
-    if effective_status == "blocked" and approval_required:
+    # A policy denial is final. A critic requesting review cannot turn it
+    # into a pending approval that an operator might try to resume.
+    denied = "rbac_denied" in (task_graph_execution.get("errors") or []) or (
+        isinstance(final, dict) and final.get("decision") in {
+            "denied", "revoked", "rejected", "stale_or_replayed", "context_conflict"
+        }
+    )
+    if effective_status == "blocked" and approval_required and not denied:
         effective_status = "pending_approval"
     output = dict(result)
     output.update(

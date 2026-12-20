@@ -23,7 +23,7 @@ from riskagent_backend.contracts.approval import (
 from riskagent_backend.governance.prompt_guard import tag_untrusted_payload
 from riskagent_backend.orchestration.hitl_policy import hitl_auto_approve_enabled
 from riskagent_backend.orchestration.tool_executor import execute_agent_command, new_agent_command
-from riskagent_backend.orchestration.tool_registry import get_tool_meta
+from riskagent_backend.orchestration.tool_registry import get_tool_meta, hosted_alert_owner
 from riskagent_backend.orchestration.watchdog import hash_tool_params, resolve_step_timeout_seconds
 from riskagent_backend.proactive_agents import ProactiveAgentResult
 from riskagent_backend.utils.ids import new_command_id, new_run_id
@@ -203,7 +203,8 @@ class NodeExecutor:
         # A pending step approval must never be requested for a non-executable draft.
         if kind == "tool_call" and node.get("tool_name") == "write_alert":
             if self._alert_host is not None:
-                if node.get("target_agent") != "manager":
+                owner = hosted_alert_owner()
+                if not owner or node.get("target_agent") != owner:
                     return {"status": "blocked", "error": "rbac_denied", "failure_classification": "permission"}
                 parents = {key: node_outputs.get(key) for key in self._extract_direct_parent_ids(node, direct_parent_ids)}
                 cancelled = Event()

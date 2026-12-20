@@ -329,7 +329,8 @@ class ProactiveOrchestratorAgent(BaseProactiveAgent):
     - BDI 模型:维护任务规划信念
     """
     
-    def __init__(self) -> None:
+    def __init__(self, *, hosted_alerts: bool = False) -> None:
+        self._hosted_alerts = hosted_alerts
         super().__init__(
             name="orchestrator",
             system_prompt=self._build_system_prompt(),
@@ -340,7 +341,16 @@ class ProactiveOrchestratorAgent(BaseProactiveAgent):
         )
     
     def _build_system_prompt(self) -> str:
-        return ORCHESTRATOR_SYSTEM_PROMPT
+        if not self._hosted_alerts:
+            return ORCHESTRATOR_SYSTEM_PROMPT
+        return ORCHESTRATOR_SYSTEM_PROMPT + (
+            "\nThe server provides a governed alert service. A side-effect flag is optional. "
+            "For an explicit request to submit, seek approval for, or resume an alert, "
+            "plan one write_alert tool_call followed by finalize. The service resolves "
+            "risk evidence and decides whether to request review, pause, reject or execute. "
+            "Do not invent alert fields, approvals or parent reads. Preserve all explicitly "
+            "requested dependencies. Read-only queries and ambiguous intent must never write."
+        )
 
     def _init_desires(self) -> None:
         """初始化愿望."""

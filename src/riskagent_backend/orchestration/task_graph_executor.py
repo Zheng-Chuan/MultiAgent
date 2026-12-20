@@ -25,6 +25,7 @@ from riskagent_backend.contracts.task_graph import normalize_task_graph
 from riskagent_backend.orchestration.node_executors import NodeExecutor, receipt_status
 from riskagent_backend.services.alert_preflight import HistoricalBook
 from riskagent_backend.orchestration.tool_executor import execute_agent_command  # noqa: F401
+from riskagent_backend.orchestration.tool_registry import hosted_alert_owner
 from riskagent_backend.orchestration.watchdog import resolve_max_graph_steps
 from riskagent_backend.proactive_agents import ProactiveAgentResult
 
@@ -85,6 +86,13 @@ class TaskGraphExecutor:
         edges = [dict(edge) for edge in graph.get("edges", []) if isinstance(edge, dict)]
         prior_state = dict(execution_state) if isinstance(execution_state, dict) else {}
         if self._alert_host is not None:
+            # Resolve an omitted route on the execution copy, before lifecycle
+            # callbacks. A specified role (even an invalid one) is never replaced.
+            owner = hosted_alert_owner()
+            for node in nodes:
+                if (owner and node.get("kind") == "tool_call" and node.get("tool_name") == "write_alert"
+                        and node.get("target_agent") is None):
+                    node["target_agent"] = owner
             # Never trust a restored claim that the write has already completed.
             # Its predecessors remain subject to host-attested output hashes.
             writes = {n["step_id"] for n in nodes if n.get("tool_name") == "write_alert"}
@@ -129,6 +137,7 @@ class TaskGraphExecutor:
         remaining = {str(node["step_id"]): node for node in nodes}
         node_statuses = self._build_node_statuses(nodes=nodes, completed=completed, skipped=skipped)
         final_output: dict[str, Any] = {}
+        hosted_writes = []
         status = "completed"
         failed_step_id: str | None = None
         blocked_step_id: str | None = None
@@ -309,6 +318,9 @@ class TaskGraphExecutor:
                         delegate_results[node_result["delegate_result"].meta["agent_name"]] = node_result["delegate_result"]
                     if isinstance(node_result.get("final_output"), dict):
                         final_output = node_result["final_output"]
+                        if (self._alert_host is not None and node.get("kind") == "tool_call"
+                                and node.get("tool_name") == "write_alert" and node_result.get("receipt")):
+                            hosted_writes.append(final_output)
                 elif node_result["status"] == "skipped":
                     skipped.add(step_id)
                 elif node_result["status"] == "stopped":
@@ -351,6 +363,10 @@ class TaskGraphExecutor:
             if should_stop or status == "failed":
                 break
 
+        # A generic finalize summary cannot replace the live host receipt.
+        # Never promote restored node outputs or conceal a downstream failure.
+        if status == "completed" and len(hosted_writes) == 1:
+            final_output = hosted_writes[0]
         if not final_output:
             final_output = self._build_fallback_final_output(task=task, delegate_results=delegate_results, receipts=receipts)
 

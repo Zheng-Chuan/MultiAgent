@@ -236,7 +236,7 @@ def test_service_executes_only_fresh_scoped_and_attested_graph(tmp_path, monkeyp
     task = dict(task_id="job", session_id="s", content=original.instruction)
     mode = "accept"
 
-    def run():
+    def run(*, route=True):
         return asyncio.run(
             TaskGraphExecutor(delegate_handlers={}, alert_host=service()).execute(
                 task=task,
@@ -247,13 +247,14 @@ def test_service_executes_only_fresh_scoped_and_attested_graph(tmp_path, monkeyp
                             step_id="alert",
                             kind="tool_call",
                             tool_name="write_alert",
-                            target_agent="manager",
+                            **({"target_agent": "manager"} if route else {}),
                             reason="write",
                             status="pending",
                             params={"approval": {"approved": True}},
-                        )
+                        ),
+                        dict(step_id="end", kind="finalize", reason="summarize"),
                     ],
-                    edges=[],
+                    edges=[dict(from_step_id="alert", to_step_id="end")],
                 ),
                 execution_state={"completed_steps": ["alert"]},
             )
@@ -294,10 +295,11 @@ def test_service_executes_only_fresh_scoped_and_attested_graph(tmp_path, monkeyp
     task["task_id"] = "other"
     assert run()["final_output"]["decision"] == "stale_or_replayed"
     task["task_id"] = "target"
-    result = run()
+    result = run(route=False)
     assert (
         result["status"] == "completed" and result["final_output"]["verified"]
     ), result
+    assert result["task_graph_execution"]["trace"][0]["target_agent"] == "manager"
     assert result["receipts"][0]["ok"] and len(saved) == 1
     assert run()["final_output"]["decision"] == "stale_or_replayed"
 
@@ -516,3 +518,45 @@ def test_event_revocation_prevents_dispatch_and_stale_time(tmp_path):
     )
     assert host.execute(task, "alert", {})["decision"] == "revoked"
     assert host.execute(task, "alert", {})["decision"] == "denied"
+
+def test_hosted_route_never_substitutes_authority(tmp_path, monkeypatch):
+    import asyncio
+    from dataclasses import replace
+    from riskagent_backend.orchestration import tool_registry
+    from riskagent_backend.orchestration.alert_host import AlertHost
+    from riskagent_backend.orchestration.task_graph_executor import TaskGraphExecutor
+    from riskagent_backend.orchestration.workflow_result_builder import build_workflow_output
+
+    monkeypatch.setenv("HITL_AUTO_APPROVE", "false")
+    attempts = []
+    host = AlertHost(
+        tmp_path / "ledger", load=lambda *ids: attempts.append(ids),
+        review=lambda _: (_ for _ in ()).throw(AssertionError("unexpected review")),
+    )
+    task = dict(task_id="task", session_id="owner", content="请核实后写入告警")
+
+    def run(service=host, **route):
+        node = dict(kind="tool_call", tool_name="write_alert", step_id="write", **route)
+        result = asyncio.run(TaskGraphExecutor(
+            delegate_handlers={}, alert_host=service,
+        ).execute(task=task, task_graph=dict(nodes=[node], edges=[])))
+        assert node.get("target_agent") == route.get("target_agent")
+        result["critic_plan"] = {"require_human_approval": True}
+        return build_workflow_output(task=task, run_id="run", result=result, start_time=time.time())
+
+    for role in ("risk_analyst", "manager_agent", "", "unknown"):
+        bad = run(target_agent=role)
+        assert bad["status"] == "blocked"
+        assert "rbac_denied" in bad["task_graph_execution"]["errors"]
+    assert not attempts
+    assert run(None)["task_graph_execution"]["trace"][0]["target_agent"] is None
+    denied = run()
+    assert denied["status"] == "blocked"
+    assert denied["final_output"]["decision"] == "denied"
+    assert attempts == [("owner", "task", "write")]
+    meta = tool_registry.get_tool_meta("write_alert")
+    for invalid in (None, replace(meta, allowed_targets=None), replace(meta, owner="worker"),
+                    replace(meta, side_effect_policy=None)):
+        monkeypatch.setitem(tool_registry._TOOL_REGISTRY, "write_alert", invalid)
+        assert "rbac_denied" in run()["task_graph_execution"]["errors"]
+    assert len(attempts) == 1

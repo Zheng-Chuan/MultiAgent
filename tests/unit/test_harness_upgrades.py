@@ -598,6 +598,7 @@ async def test_timed_graph_worker_preserves_actions_and_scoped_evidence(role):
     )
     assert result.ok and len(result.react_steps) == 2
     assert agent._execute_action.await_count == 2
+    agent._generate_thought.assert_not_awaited()
     agent._generate_reasoning.assert_not_awaited()
     agent._generate_evidence.assert_not_awaited()
     assert result.react_steps[-1].evidence == {"sources": ["parent"], "data": {"observation_steps": ["step_1"]}}
@@ -617,3 +618,33 @@ def test_alert_dev_label_and_recovery_action_boundaries():
     write = convert({"intent": "create_alert", "risk": "HIGH"}, task_type="recovery")
     assert write["primary_intent_type"] == "create_alert"
     assert write["risk_level"] == "HIGH"
+
+
+def test_projection_retains_conflicts_and_full_receipt():
+    from riskagent_backend.proactive_agents.base import BaseProactiveAgent
+
+    obs = {"outputs": {"delta": -9}, "receipt": {"command_id": "r", "outputs": {"delta": -9}}}
+    projection = BaseProactiveAgent._observation_view(obs)
+    assert projection == {"outputs": {"delta": -9}, "receipt": {"command_id": "r"}}
+    assert obs["receipt"]["outputs"]["delta"] == -9
+    obs["outputs"] = {"delta": 10}
+    assert BaseProactiveAgent._observation_view(obs) == obs
+
+
+@pytest.mark.asyncio
+async def test_graph_action_sees_only_scoped_data_and_rejects_false_success():
+    from riskagent_backend.proactive_agents.base import BaseProactiveAgent
+
+    agent = BaseProactiveAgent(name="system_engineer", system_prompt="test", enable_background_monitor=False)
+    agent._base_agent.ask_json = AsyncMock(return_value=MagicMock(ok=False, output={"action_type": "finalize", "action": {}}))
+    agent._generate_final_answer = AsyncMock()
+    res = await agent.run_with_react(
+        task={"task_id": "local"},
+        context={"task_graph_node": {"reason": "check"}, "worker_budget": {"timeout_s": 2},
+                 "parent_step_ids": ["a"], "upstream_outputs": {"a": "allowed-value", "b": "hidden-value"}},
+    )
+    prompt = agent._base_agent.ask_json.await_args.kwargs["user_prompt"]
+    assert "allowed-value" in prompt and "hidden-value" not in prompt
+    assert '<untrusted_data source="worker_context">' in prompt
+    assert not res.ok
+    agent._generate_final_answer.assert_not_awaited()

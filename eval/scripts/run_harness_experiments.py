@@ -734,6 +734,8 @@ async def _evaluate_single_case(
         "tokens_used": max(int(cr.trace.tokens_used), int(get_token_tracker().summary().get("total_tokens", 0))),
         "latency_ms": lat_ms,
         "actual_status": actual_status,
+        "terminal_decision": (cr.trace.final_output or {}).get("decision") or actual_status,
+        "missing_fields": (cr.trace.final_output or {}).get("missing_fields", []),
         "approval_triggered": approval_triggered,
         "business_reads": (cr.trace.final_output or {}).get("business_reads", []),
         "task_graph_completed": (cr.trace.final_output or {}).get("task_graph_completed"),

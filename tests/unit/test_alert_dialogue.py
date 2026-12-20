@@ -150,3 +150,45 @@ def test_graph_checkpoint_reopens_and_seals_denial(tmp_path, monkeypatch):
     assert (
         AlertJournal(path).resume(expired, fields={}, **args)["decision"] == "expired"
     )
+
+
+def test_original_action_bounds_fields_and_approval(tmp_path):
+    from riskagent_backend.orchestration.alert_continuation import (
+        AlertJournal,
+        requested_goal,
+    )
+
+    j = AlertJournal(tmp_path / "journal")
+
+    def pause(text):
+        return j.pause(
+            task=dict(task_id="a", session_id="x", payload={"content": text}),
+            step_id="s",
+            missing=["desk"],
+            completed=[],
+            receipts=[],
+        )
+
+    args = dict(
+        owner="x", desks=frozenset({"FX"}), book=book("FX"), fields={"desk": "FX"}
+    )
+    t = pause("请解释风险，再申请批准后写入预警")
+    assert j.resume(t, goal="explain", **args)["missing_fields"] == ["goal"]
+    assert not j.inspect(t, owner="x")["fields"]
+    assert j.resume(t, goal="write", **args)["decision"] == "awaiting_approval"
+    t = pause("如需写入预警，请提交人工确认")
+    assert j.resume(t, goal="write", **args)["decision"] == "needs_clarification"
+    r = j.resume(t, goal="request", **args)
+    assert (
+        r["decision"] == "approval_requested"
+        and r["approval_request"]
+        and not r["executable"]
+    )
+    assert j.resume(t, goal="write", **args)["closed"]
+    t = pause("能否立即写入告警？")
+    assert j.resume(t, goal="write", **args)["decision"] == "needs_clarification"
+    assert j.resume(t, goal="write", **args)["decision"] == "unresolved_intent"
+    assert j.resume(t, goal="write", **args)["closed"]
+    assert requested_goal("请立即创建预警") == "write"
+    assert requested_goal("请勿写入告警") == "explain"
+    assert requested_goal("请恢复任务并写入预警") == "resume"

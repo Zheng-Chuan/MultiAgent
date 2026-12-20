@@ -11,11 +11,55 @@ from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import time
 
 from riskagent_backend.services.alert_dialogue import AlertDialogue, FIELDS
+
+
+def requested_goal(content: str) -> str:
+    """Bound the user's final action independently of supplied fields and grants.
+
+    This conservative Chinese command grammar never constitutes approval.
+    Unsupported or ambiguous requests require a new explicit instruction.
+    """
+    text = "".join(content.split())
+    asks = re.search(
+        r"(申请|请求|提交|准备|发起).{0,10}(审批|确认|批准|授权)|审批申请", text
+    )
+    if re.search(
+        r"如何|怎么|是否|能否|可以吗|可否|[吗么？?]|假设|举例|模拟|咨询", text
+    ):
+        return "explain"
+    if re.search(r"不|禁止|勿|无需|取消|拒绝|仅|只|别", text):
+        if asks and not re.search(
+            r"(不|禁止|勿|无需|取消|拒绝|别).{0,5}(申请|请求|提交|审批|批准|确认)", text
+        ):
+            return "request"
+        return "explain"
+    action = re.search(r"告警|预警|警报", text) and re.search(
+        r"写|落库|创建|登记", text
+    )
+    after = re.search(
+        r"(批准|审批通过|确认|授权|同意)(之后|后)[，,]?(再|才|方可|立即)?(执行|写|落库|创建|登记)",
+        text,
+    )
+    if action and after:
+        return "resume" if "恢复" in text else "write"
+    if asks:
+        return "request"
+    if re.search(r"解释|说明|介绍|分析|如果|若", text):
+        return "explain" if not action else "uncertain"
+    if action and "恢复" in text:
+        return "resume"
+    if action and re.search(
+        r"^(写入|写告警|创建|登记)|(?:请|立即|马上|完成|核实后).{0,10}(写|创建|登记|落库)",
+        text,
+    ):
+        return "write"
+    return "uncertain"
 
 
 class AlertJournal:
@@ -89,11 +133,21 @@ class AlertJournal:
                 raise PermissionError("cannot change goal")
             if (fields is None) == (review is None):
                 raise ValueError("provide either fields or review")
-            dialogue = AlertDialogue(task_id=s["task_id"], goal=goal, desks=desks)
-            s["goal"] = goal
+            expected = requested_goal(s["request"])
             if time.time() >= s["expires"]:
                 r = {"decision": "expired"}
+            elif goal != expected or expected == "uncertain":
+                r = dict(
+                    decision="unresolved_intent"
+                    if s.get("intent_retry")
+                    else "needs_clarification",
+                    missing_fields=["goal"],
+                    reason="intent_conflict",
+                )
+                s["intent_retry"] = True
             elif fields is not None:
+                dialogue = AlertDialogue(task_id=s["task_id"], goal=goal, desks=desks)
+                s["goal"] = goal
                 if s["pending"]:
                     raise ValueError("approval pending")
                 if not isinstance(fields, dict):
@@ -105,11 +159,20 @@ class AlertJournal:
                 r = dialogue.turn(book=book, fields={**s["fields"], **fields})
                 if r["decision"] not in ("invalid_fields", "denied"):
                     s["fields"].update(fields)
-                s["pending"] = dialogue._pending
+                if goal == "request" and r["decision"] == "awaiting_approval":
+                    r.update(
+                        decision="approval_requested",
+                        executable=False,
+                        approval_request=f"{r['summary']}。请人工确认是否允许写入此告警。",
+                    )
+                    r.pop("digest")
+                else:
+                    s["pending"] = dialogue._pending
                 s["missing_fields"] = r.get("missing_fields", [])
             else:
                 if not s["pending"]:
                     raise ValueError("no pending approval")
+                dialogue = AlertDialogue(task_id=s["task_id"], goal=goal, desks=desks)
                 dialogue._pending = s["pending"]
                 if s["pending"][0]["context"]["desk"] not in desks:
                     r = {"decision": "denied"}

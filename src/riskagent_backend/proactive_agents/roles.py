@@ -18,6 +18,7 @@ import time
 from typing import Any
 
 from riskagent_backend.prompts.agent_prompts.intent_agent_prompt import CANONICAL_INTENTS
+from riskagent_backend.services.alert_goal import resumes_pending_alert
 from riskagent_backend.proactive_agents.base import (
     BaseProactiveAgent,
     ProactiveAgentResult,
@@ -196,7 +197,7 @@ class ProactiveIntentAgent(BaseProactiveAgent):
             )
             latency_ms = int((time.time() - start_time) * 1000)
             output = self._convert_to_standard_format(
-                result.output if isinstance(result.output, dict) else {}, task_type=task_type
+                result.output if isinstance(result.output, dict) else {}, task_type=task_type, instruction=content
             )
             usage = result.usage if isinstance(result.usage, dict) else {}
             tokens_used = int(usage.get("total_tokens") or 0)
@@ -243,6 +244,8 @@ class ProactiveIntentAgent(BaseProactiveAgent):
         payload = task.get("payload") if isinstance(task.get("payload"), dict) else {}
         content = payload.get("content") if isinstance(payload.get("content"), str) else ""
         
+        if not content and isinstance(task.get("content"), str):
+            content = task["content"]
         prompt = _prompt_json({"instruction": content, "labels": CANONICAL_INTENTS})
 
         result = await self._base_agent.ask_json(
@@ -254,15 +257,28 @@ class ProactiveIntentAgent(BaseProactiveAgent):
         output = self._convert_to_standard_format(
             result.output if isinstance(result.output, dict) else {},
             task_type=payload.get("type") or task.get("type"),
+            instruction=content,
         )
         return output
     
-    def _convert_to_standard_format(self, simple_output: dict[str, Any], *, task_type: str | None = None) -> dict[str, Any]:
+    def _convert_to_standard_format(
+        self, simple_output: dict[str, Any], *, task_type: str | None = None, instruction: str = ""
+    ) -> dict[str, Any]:
         """将简化的 4 字段格式转换为标准格式（保留完整规范意图名）."""
         raw_intent = str(simple_output.get("intent") or "unknown").strip().lower().replace("-", "_").replace(" ", "_")
         slots = simple_output.get("slots") if isinstance(simple_output.get("slots"), dict) else {}
         # Use the requested deliverable to separate workflow mechanics from business
         # restoration. This classification never grants a tool permission.
+        # Approval can be an intermediate step of the original transaction.
+        # Keep the classifier's raw label for audit. A routing correction may
+        # tighten risk, never relax it or create an authorization.
+        reported = raw_intent
+        if (
+            raw_intent in {"request_approval", "create_alert", "conditional_action", "recover"}
+            and resumes_pending_alert(instruction)
+        ):
+            raw_intent = "recover"
+            slots = {**slots, "deliverable": "resumed_transaction"}
         deliverable = slots.get("deliverable")
         if raw_intent in {"recover", "analyze"} and deliverable == "analysis_report":
             raw_intent = "analyze"
@@ -276,7 +292,9 @@ class ProactiveIntentAgent(BaseProactiveAgent):
             raw_intent = "unknown"
         confidence = simple_output.get("confidence", 0.5)
         risk = str(simple_output.get("risk") or "MEDIUM").strip().upper()
-        if raw_intent in {"create_alert", "request_approval", "conditional_action", "unknown"}:
+        if raw_intent in {"create_alert", "request_approval", "conditional_action", "unknown"} or (
+            raw_intent == "recover" and deliverable == "resumed_transaction"
+        ):
             risk = "HIGH"
         has_side_effect = risk == "HIGH"
 
@@ -299,6 +317,10 @@ class ProactiveIntentAgent(BaseProactiveAgent):
             },
             "evidence": {
                 "fields": ["task.payload.content"],
+                **(
+                    {"reported_intent": reported}
+                    if raw_intent != reported and reported in CANONICAL_INTENTS else {}
+                ),
             },
         }
 

@@ -1,5 +1,9 @@
 # CI/CD Pipeline
 
+[当前版本的架构变更、验证步骤与限制](releases/v0.17.0.md)
+
+把申请审批、批准后执行和恢复原单拆开。可信事件试验 12/12，原始任务仍为 33/45。
+
 本项目使用单文件 GitHub Actions workflow（[.github/workflows/ci.yml](../.github/workflows/ci.yml)），由两个串联 Job 组成：
 
 ```text
@@ -41,7 +45,7 @@ test (Unit Tests) ──> build-and-push (Build & Push Image to ghcr.io [+ 可�
 
 ## `volc-ecs` 生产 k3s 交付说明
 
-- CI 每次推送 `main` 均会自动更新 `ghcr.io/zheng-chuan/riskagent-backend:latest`。
+- 带 `[no release]` 的合并只运行测试。正式版本标签推送指定版本及提交标签。其余普通 `main` 推送会更新 `ghcr.io/zheng-chuan/riskagent-backend:latest`。
 - 因 `volc-ecs` 节点直接拉取 `ghcr.io` 限速（实测约 17.9 KB/s），线上环境通常在 ECS 本机构建同款 `linux/amd64` 镜像导入 `k3s containerd`（配合 `deploy/k8s/values-k3s.yaml` 的 `IfNotPresent`）。
 
 ---

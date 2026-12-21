@@ -1,5 +1,9 @@
 # MultiAgent
 
+[使用与维护](docs/README.md) · [第十七轮变更和验证](docs/releases/v0.17.0.md) · [GitHub Release](https://github.com/Zheng-Chuan/MultiAgent/releases/tag/v0.17.0)
+
+**v0.17.0**　把申请审批、批准后执行和恢复原单拆开。可信事件试验 12/12，原始任务仍为 33/45。
+
 本仓库负责多智能体任务、工具、审批和恢复。任务执行界面与其他四个项目的前端统一在 [RiskAgent-FrontEnd](https://github.com/Zheng-Chuan/RiskAgent-FrontEnd) 维护。Python 包名 `riskagent_backend` 和现有服务接口继续兼容。
 
 面向金融风控场景的多角色智能体后端服务。它把用户风控任务、系统监控事件、人工审批恢复和定时巡检任务接入同一套 Python 执行内核，通过结构化 `TaskGraph` 状态机调度专业角色和受控工具，产出可审计的回执（receipt）与全链路轨迹（`run_trace.v2`）。

@@ -78,7 +78,7 @@ jobs:
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.sha_tag }}
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
           labels: |
-            org.opencontainers.image.source=https://github.com/Zheng-Chuan/RiskAgent-BackEnd
+            org.opencontainers.image.source=https://github.com/Zheng-Chuan/MultiAgent
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

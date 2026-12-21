@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RiskAgent-BackEnd 服务端
+MultiAgent 服务端
 用于金融衍生品风险管理的 MCP 服务
 """
 

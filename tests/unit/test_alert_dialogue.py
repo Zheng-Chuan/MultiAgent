@@ -658,3 +658,68 @@ def test_pending_identity_only_renames_an_unambiguous_root_write():
         assert nodes[0] == dict(write, step_id="frozen")
         assert nodes[1]["parent_id"] == "frozen"
     assert write["step_id"] == "new"
+
+
+def test_authenticated_continuation_fails_closed_and_rechecks(tmp_path):
+    from dataclasses import replace
+    from threading import RLock
+    import pytest
+    from riskagent_backend.orchestration.alert_context import (
+        EventContext, EventSessions, Session, evidence_digest,
+    )
+    from riskagent_backend.orchestration.alert_host import Review
+    from riskagent_backend.orchestration.alert_continuation import AlertJournal
+    from riskagent_backend.services.alert_preflight import fingerprint
+
+    now = int(time.time())
+    op = Operator("reviewer", frozenset({"FX"}), now + 600, b"o" * 32)
+    session = Session("analyst", "请核实后写入告警", now + 600, op.desks, book("FX"), (op,))
+    event = EventContext(
+        "limits", "e", session.subject, "owner", "task", "step", now, now + 600,
+        False, "FX", "abs_delta", "2025-02-01",
+        evidence_digest(session.book, "FX", "2025-02-01"),
+    )
+    events = ()
+    journal = AlertJournal(tmp_path / "journal")
+    parents = {"prior": {"source": "signed"}}
+
+    def start(ttl=600, **fields):
+        return journal.pause(task=dict(task_id="task", session_id="owner",
+                                       content=session.instruction, context=fields),
+                             step_id="step", missing=["desk"], completed=["prior"],
+                             receipts=[], parents=parents, ttl=ttl)
+
+    approvals = []
+    def revoke(app):
+        nonlocal events
+        approvals.append(app)
+        events = (replace(event, revoked=True),)
+        return Review(app["digest"], True, op.credential)
+
+    def resume(token, owner="owner"):
+        return journal.resume_from_events(
+            token, owner=owner, ledger=tmp_path / "ledger", review=revoke,
+            sessions=EventSessions("limits", lambda *_: session, lambda *_: events),
+            dispatch_guard=RLock,
+        )["decision"]
+
+    token = start()
+    with pytest.raises(PermissionError):
+        resume(token, "other")
+    assert resume(start(-1)) == "expired"
+    assert resume(token) == "needs_clarification"
+    events = (event, event)
+    assert resume(token) == "needs_clarification"
+    events = (event,)
+    assert resume(token) == "context_conflict"
+    session = replace(session, parent_digests={"prior": fingerprint(parents["prior"])})
+    assert resume(start(desk="EQ")) == "context_conflict"
+    assert not approvals
+    assert resume(token) == "revoked"
+    assert resume(token) == "stale_or_replayed"
+    assert len(approvals) == 1
+    assert "parents" not in journal.inspect(token, owner="owner")
+    events = (event,)
+    session = replace(session, instruction="只提交审批申请")
+    assert resume(start()) == "approval_requested"
+    assert len(approvals) == 1

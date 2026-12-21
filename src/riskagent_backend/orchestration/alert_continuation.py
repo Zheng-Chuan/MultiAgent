@@ -80,7 +80,7 @@ class AlertJournal:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
-    def pause(self, *, task, step_id, missing, completed, receipts, ttl=1800):
+    def pause(self, *, task, step_id, missing, completed, receipts, ttl=1800, parents=None):
         payload = task.get("payload") or task
         owner = task.get("session_id")
         if not owner or not task.get("task_id") or not payload.get("content"):
@@ -92,6 +92,8 @@ class AlertJournal:
             step_id=step_id,
             missing_fields=missing,
             completed_steps=sorted(completed),
+            # Private graph checkpoint. No client can substitute predecessor results.
+            parents=parents if parents is not None else {},
             prior_commands=[r["command_id"] for r in receipts if r.get("command_id")],
             fields={k: ctx[k] for k in FIELDS if k in ctx},
             expires=time.time() + ttl,
@@ -121,7 +123,82 @@ class AlertJournal:
         with self._transaction() as db:
             state = self._load(db, token, owner)
             state.pop("pending")
+            state.pop("parents", None)
             return state
+
+    def resume_from_events(self, token, *, owner, sessions, ledger, review, dispatch_guard):
+        """Continue the exact interrupted step from a trusted event, never a model patch.
+
+        Bind before external review. No SQLite lock crosses the network. The host
+        owns the unique dispatch claim and revalidates the grant after approval.
+        """
+        from .alert_host import AlertHost, blocked
+        from riskagent_backend.services.alert_preflight import fingerprint
+
+        if not all(map(callable, (sessions, review, dispatch_guard))):
+            raise ValueError("trusted service ports required")
+        with self._transaction() as db:
+            saved = self._load(db, token, owner)
+        if saved["terminal"]:
+            return blocked("stale_or_replayed")
+        if time.time() >= saved["expires"]:
+            return blocked("expired")
+        if saved["pending"] or saved["goal"] is not None or "parents" not in saved:
+            return blocked("context_conflict")
+        task_id, step_id = saved["task_id"], saved["step_id"]
+        goal = requested_goal(saved["request"])
+        if goal not in {"request", "write", "resume"}:
+            return blocked("needs_clarification", missing_fields=["goal"])
+        key = owner, task_id, step_id
+        grant = sessions(*key)
+        if not grant:
+            return blocked("needs_clarification", missing_fields=saved["missing_fields"])
+        parents = saved["parents"]
+        if (
+            grant.instruction != saved["request"]
+            or not grant.revision
+            or not grant.field_source.startswith("event:")
+            or any(grant.fields.get(k) != v for k, v in saved["fields"].items())
+            or not set(FIELDS).issubset(grant.fields)
+            or any(v is None for v in parents.values())
+            or grant.parent_digests != {k: fingerprint(v) for k, v in parents.items()}
+        ):
+            return blocked("context_conflict")
+        binding = fingerprint([grant.subject, grant.revision, grant.fields, grant.parent_digests])
+        with self._transaction() as db:
+            state = self._load(db, token, owner)
+            if state != saved or state.get("event_binding"):
+                return blocked("stale_or_replayed")
+            state["event_binding"] = binding
+            self._save(db, token, state)
+
+        def reload(*identity):
+            current = sessions(*identity)
+            if identity == key and current == grant and time.time() < saved["expires"]:
+                return current
+            return None
+
+        host = AlertHost(ledger, load=reload, review=review, dispatch_guard=dispatch_guard)
+        task = dict(task_id=task_id, session_id=owner, content=saved["request"],
+                    context=saved["fields"])
+        result = host.execute(task, step_id, parents)
+        result.update(task_id=task_id, step_id=step_id,
+                      write_verified=result.get("verified") is True
+                      and result["decision"] in {"completed", "replayed"})
+        with self._transaction() as db:
+            state = self._load(db, token, owner)
+            state["events"].append(dict(at=time.time(), decision=result["decision"],
+                                        binding=binding))
+            # Waiting authorizations live in the host ledger, never in the
+            # manual dialogue branch. Any retry must use the frozen command.
+            state["terminal"] = result
+            self._save(db, token, state)
+        return result
+
+    @staticmethod
+    def _save(db, token, state):
+        db.execute("UPDATE continuations SET state=? WHERE id=?",
+                   (json.dumps(state, allow_nan=False), token))
 
     def resume(self, token, *, owner, goal, desks, book, fields=None, review=None):
         """Exactly one turn per transaction. Approval is a separate host event."""
@@ -129,6 +206,8 @@ class AlertJournal:
             s = self._load(db, token, owner)
             if s["terminal"]:
                 return {**s["terminal"], "closed": True}
+            if s.get("event_binding"):
+                raise PermissionError("event-bound turn")
             if s["goal"] is not None and s["goal"] != goal:
                 raise PermissionError("cannot change goal")
             if (fields is None) == (review is None):

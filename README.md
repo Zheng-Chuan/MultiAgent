@@ -150,3 +150,9 @@ PYTHONPATH=src .venv/bin/python -m riskagent_backend.cli.replay <run_id>
   - [监控与指标说明](monitoring/README.md)
   - [项目履历与面试问答](docs/RESUME.md) / [docs/INTERVIEW.md](docs/INTERVIEW.md)
   - [变更记录](CHANGELOG.md)
+
+### 可信事件续办
+
+当历史告警缺少交易台、指标或业务日期时，宿主在私有日志保存任务、步骤和直接依赖。由受信服务调用 `AlertJournal.resume_from_events`，传入原会话、EventSessions、共享执行账本、独立审批和与撤权方共用的锁。事件缺失或多义时允许继续澄清。事件必须与原步骤、当前授权、历史快照和上游结果摘要一致。旧日志缺少依赖信息时拒绝自动续办。
+
+审批申请只生成申请。写入必须走独立审批、锁内复核及数据库回读。完成一次事件绑定后禁止切换到手工补参分支。审批等待由宿主账本接管，故障后先按任务标识查账，禁止盲目重发。单轮任务成功率与后续业务终态分开记录。

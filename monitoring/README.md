@@ -1,4 +1,4 @@
-# RiskAgent-BackEnd 监控与可观测性
+# MultiAgent 监控与可观测性
 
 本项目可观测性由三部分组成：**Prometheus + Grafana 指标栈**、**OpenTelemetry GenAI Span 导出（`otel_genai.py`）** 与 **离线运行轨迹（`run_trace.v2`）**。
 

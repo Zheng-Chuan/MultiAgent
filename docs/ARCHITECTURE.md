@@ -1,6 +1,6 @@
-# RiskAgent-BackEnd 系统架构
+# MultiAgent 系统架构
 
-本文档说明 `RiskAgent-BackEnd` 当前真实运行的系统结构、模块职责与运行边界，所有路径、类名、标志位与端口均与 `src/` 及部署配置一致。
+本文档说明 `MultiAgent` 当前真实运行的系统结构、模块职责与运行边界，所有路径、类名、标志位与端口均与 `src/` 及部署配置一致。
 
 > **架构基线**：
 > - **编排内核**：自研轻量 `TaskGraph` DAG 状态机（**不使用 LangGraph**）。

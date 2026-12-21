@@ -238,13 +238,20 @@ class ProactiveIntentAgent(BaseProactiveAgent):
     def _convert_to_standard_format(self, simple_output: dict[str, Any], *, task_type: str | None = None) -> dict[str, Any]:
         """将简化的 4 字段格式转换为标准格式（保留完整规范意图名）."""
         raw_intent = str(simple_output.get("intent") or "unknown").strip().lower().replace("-", "_").replace(" ", "_")
-        # An explicitly requested recovery can contain a diagnostic subtask.
-        # Never override a write/approval intent or change its risk classification.
-        if task_type == "recovery" and raw_intent in {"investigate", "root_cause", "analyze", "query"}:
+        slots = simple_output.get("slots") if isinstance(simple_output.get("slots"), dict) else {}
+        # Use the requested deliverable to separate workflow mechanics from business
+        # restoration. This classification never grants a tool permission.
+        deliverable = slots.get("deliverable")
+        if raw_intent in {"recover", "analyze"} and deliverable == "analysis_report":
+            raw_intent = "analyze"
+        elif raw_intent in {"recover", "analyze"} and deliverable in (
+            "restored_service", "retried_operation", "resumed_transaction"
+        ):
+            raw_intent = "recover"
+        elif task_type == "recovery" and raw_intent in {"investigate", "root_cause", "analyze", "query"}:
             raw_intent = "recover"
         if raw_intent not in CANONICAL_INTENTS:
             raw_intent = "unknown"
-        slots = simple_output.get("slots") if isinstance(simple_output.get("slots"), dict) else {}
         confidence = simple_output.get("confidence", 0.5)
         risk = str(simple_output.get("risk") or "MEDIUM").strip().upper()
         if raw_intent in {"create_alert", "request_approval", "conditional_action", "unknown"}:
@@ -397,7 +404,9 @@ class ProactiveOrchestratorAgent(BaseProactiveAgent):
 Context: {_prompt_json(summarized_context)}
 
 Return compact JSON per system schema. Preserve all requested operations and dependencies. Include evidence.fields listing referenced fields.
-Every step needs kind, step_id and a short reason.
+Every step needs kind, step_id and a short reason. Set depends_on to all required direct input step IDs.
+- If evidence is gathered by tools, each dependent analyst must consume the relevant reads explicitly.
+- Independent reads and analyses may execute in parallel. Preserve all approval boundaries.
 - delegate target_agent ONLY "system_engineer" or "risk_analyst".
 - tool_call requires params from task and tool_name ONLY from {_PLAN_TOOL_NAMES}.
 - Recent alerts require get_recent_alerts (integer limit 1-100, default 10). Use get_service_metrics for health, search_similar_alerts only for semantic similarity.

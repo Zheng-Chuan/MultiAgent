@@ -560,3 +560,70 @@ def test_hosted_route_never_substitutes_authority(tmp_path, monkeypatch):
         monkeypatch.setitem(tool_registry._TOOL_REGISTRY, "write_alert", invalid)
         assert "rbac_denied" in run()["task_graph_execution"]["errors"]
     assert len(attempts) == 1
+
+
+def test_read_only_event_preview_cannot_bind_or_approve(tmp_path):
+    from dataclasses import replace
+    from threading import RLock
+    from riskagent_backend.orchestration.alert_context import (
+        EventContext, EventSessions, Session, evidence_digest,
+    )
+    from riskagent_backend.orchestration.workflow_planning import (
+        _check_alert_plan, _include_alert_hint,
+    )
+
+    now = int(time.time())
+    instruction = "在需要写告警时先解释原因，再请求人工批准后执行"
+    auth = Session("user", instruction, now + 300, frozenset({"FX", "EQ"}), book("FX", "EQ"), ())
+    event = EventContext(
+        "issuer", "evt", auth.subject, "owner", "job", "unbound", now - 1,
+        now + 100, False, "FX", "abs_delta", "2025-02-01",
+        evidence_digest(auth.book, "FX", "2025-02-01"),
+    )
+    entries = (event,)
+    directory = EventSessions(
+        "issuer", lambda *_: auth, lambda *_: entries,
+        planning_authenticate=lambda owner, task: auth,
+    )
+    host = directory.host(tmp_path / "ledger", review=lambda _: 1/0, dispatch_guard=RLock)
+    task = dict(session_id="owner", task_id="job", payload=dict(content=instruction))
+    assert host.planning_hint(task) == "write"
+    assert directory("owner", "job", "unbound") is None
+    for step in ("unbound", "step_1"):
+        assert host.execute(task, step, {})["decision"] == "denied"
+    ctx = {}
+    _include_alert_hint(ctx, task, host)
+    assert ctx == {"host_alert": "write"}
+    review = {"ok": True}
+    _check_alert_plan(ctx, {"task_graph": {"nodes": [dict(kind="finalize")]}}, review)
+    assert not review["ok"]
+    review = {"ok": True}
+    node = dict(kind="tool_call", tool_name="write_alert")
+    _check_alert_plan(ctx, {"task_graph": {"nodes": [node]}}, review)
+    assert review["ok"]
+    for nodes in ([node, node], [dict(node, target_agent="risk_analyst")], [dict(node, kind="finalize")]):
+        review = {"ok": True}
+        _check_alert_plan(ctx, {"nodes": nodes}, review)
+        assert not review["ok"]
+    for entries in (
+        (), (event, event), (replace(event, revoked=True),), (replace(event, expires=now),),
+        (replace(event, subject="other"),), (replace(event, evidence_digest="wrong"),),
+        (replace(event, task_id="other"),), (replace(event, owner="other"),),
+        (replace(event, step_id="step_1"),),
+    ):
+        _include_alert_hint(ctx, {**task, "host_alert": "write"}, host)
+        assert "host_alert" not in ctx
+    entries = (event,)
+    assert replace(directory, planning_authenticate=None).planning_hint(task) is None
+    assert host.planning_hint(dict(task, payload=dict(content=instruction, context={"desk": "EQ"}))) is None
+    assert host.planning_hint(dict(task, content="other")) is None
+    for request, hint in (
+        ("请发起告警审批申请", "request"), ("如何写告警？", None),
+        ("请写入 EQ 告警", None), ("请写入 2025-01-01 告警", None),
+        ("请写入今天的告警", None), ("恢复执行告警写入", None),
+    ):
+        auth = replace(auth, instruction=request)
+        assert host.planning_hint(dict(task, payload={"content": request})) == hint
+    auth = replace(auth, instruction=instruction, book=book("FX", limit=20))
+    entries = (replace(event, evidence_digest=evidence_digest(auth.book, "FX", event.as_of)),)
+    assert host.planning_hint(task) is None

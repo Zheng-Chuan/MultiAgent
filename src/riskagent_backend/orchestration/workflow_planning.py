@@ -230,6 +230,46 @@ async def call_critic_review(
             )
 
 
+def _include_alert_hint(context, task, host):
+    """Only a host service may add this field. Refresh on each new plan."""
+    context.pop("host_alert", None)
+    preview = getattr(host, "planning_hint", None)
+    if callable(preview):
+        try:
+            goal = preview(task)
+        except Exception:
+            logger.warning("Historical event preview unavailable")
+            return
+        if type(goal) is str and goal in ("request", "write"):
+            context["host_alert"] = goal
+
+
+def _has_alert_step(output):
+    from riskagent_backend.orchestration.tool_registry import hosted_alert_owner
+
+    graph = output.get("task_graph") or output
+    candidates = [
+        n for n in graph.get("nodes", [])
+        if isinstance(n, dict) and n.get("tool_name") in ("write_alert", "submit_alerts")
+    ]
+    return (
+        len(candidates) == 1 and candidates[0].get("kind") == "tool_call"
+        and candidates[0].get("tool_name") == "write_alert"
+        and candidates[0].get("target_agent") in (None, hosted_alert_owner())
+    )
+
+
+def _check_alert_plan(context, output, review):
+    if not context.get("host_alert") or _has_alert_step(output):
+        return
+    # Use the existing one-shot replan. Never manufacture an execution step.
+    issues = review.get("issues")
+    review.update(ok=False, issues=[
+        "A verified breach requires exactly one governed write_alert step. Preserve explanation and approval order.",
+        *(issues if isinstance(issues, list) else []),
+    ])
+
+
 async def run_planning_stage(
     *,
     state: WorkflowRunState,
@@ -239,6 +279,7 @@ async def run_planning_stage(
     skill_store: Any,
     skill_usage_tracker: Any,
     memory_store: Any,
+    alert_host: Any = None,
 ) -> None:
     """Step 3: Planning (Orchestrator + Critic + Replan)."""
     task = state.task
@@ -276,6 +317,7 @@ async def run_planning_stage(
             planning_memory=state.planning_memory,
             run_id=run_id,
         )
+        _include_alert_hint(plan_context, task, alert_host)
         state.orchestrator_result = normalize_orchestrator_result(
             ensure_proactive_result(
                 await orchestrator_agent.orchestrate(
@@ -318,6 +360,7 @@ async def run_planning_stage(
         await runtime_task_store.set_current_agent(task_id=task_id, agent_id="critic")
 
         state.active_task_graph = state.orchestrator_result.output
+        _check_alert_plan(plan_context, state.active_task_graph, state.critic_result.output)
         if should_replan(state.critic_result.output):
             logger.info("[ProactiveWorkflow] Critic rejected plan. Starting replan")
             replan_base = await build_orchestrator_context(
@@ -330,6 +373,9 @@ async def run_planning_stage(
                 planning_memory=state.planning_memory,
                 run_id=run_id,
             )
+            _include_alert_hint(replan_base, task, alert_host)
+            if plan_context.get("host_alert") != replan_base.get("host_alert"):
+                raise RuntimeError("GOVERNED_ALERT_CONTEXT_CHANGED")
             replan_result = normalize_orchestrator_result(
                 ensure_proactive_result(
                     await orchestrator_agent.orchestrate(
@@ -371,6 +417,8 @@ async def run_planning_stage(
             from riskagent_backend.services.metric_method import route_method
             _ensure_governed_side_effect_step(task=task, plan_output=state.active_task_graph)
             route_method(task, state.active_task_graph)
+            if plan_context.get("host_alert") and not _has_alert_step(state.active_task_graph):
+                raise RuntimeError("GOVERNED_ALERT_STEP_MISSING_OR_AMBIGUOUS")
             await sync_planned_task_graph(
                 runtime_task_store=runtime_task_store,
                 task_id=task_id,

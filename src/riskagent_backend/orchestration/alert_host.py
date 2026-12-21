@@ -52,6 +52,25 @@ def blocked(reason, **details):
     return dict(decision=reason, **details)
 
 
+def matches_scope(auth, proposal):
+    instruction = auth.instruction
+    # An explicit desk/date in prose must never silently drift to a
+    # different single candidate. Relative dates require host resolution.
+    desk = proposal["alert"]["desk"]
+    day = proposal["evidence"]["as_of"]
+    named = {
+        s["desk"]
+        for s in auth.book.snapshots
+        if re.search(
+            rf"(?<![A-Za-z0-9]){re.escape(s['desk'])}(?![A-Za-z0-9])",
+            instruction,
+            re.I,
+        )
+    }
+    dates = set(re.findall(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", instruction))
+    return not (named - {desk} or dates - {day})
+
+
 class AlertHost:
     def __init__(
         self,
@@ -60,6 +79,7 @@ class AlertHost:
         load: Callable[[str, str, str], Session | None],
         review: Callable[[dict], Review | None],
         dispatch_guard=nullcontext,
+        planning_hint: Callable[[dict], str | None] | None = None,
     ):
         if not path.is_absolute() or path.is_symlink():
             raise ValueError("expected a private absolute path")
@@ -68,6 +88,7 @@ class AlertHost:
         # Service adapters may lock their authorization records here. Every
         # revocation writer must participate in the same locking protocol.
         self.dispatch_guard = dispatch_guard
+        self.planning_hint = planning_hint
         with closing(sqlite3.connect(path)) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS requests (task TEXT PRIMARY KEY, binding TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL)"
@@ -200,21 +221,7 @@ class AlertHost:
                 proposal["sources"][field_name] = auth.field_source
         if proposal["decision"] != "awaiting_approval":
             return proposal
-        # An explicit desk/date in prose must never silently drift to a
-        # different single candidate. Relative dates require host resolution.
-        desk = proposal["alert"]["desk"]
-        day = proposal["evidence"]["as_of"]
-        named = {
-            s["desk"]
-            for s in auth.book.snapshots
-            if re.search(
-                rf"(?<![A-Za-z0-9]){re.escape(s['desk'])}(?![A-Za-z0-9])",
-                instruction,
-                re.I,
-            )
-        }
-        dates = set(re.findall(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", instruction))
-        if named - {desk} or dates - {day}:
+        if not matches_scope(auth, proposal):
             return blocked("context_conflict")
         if (
             re.search(r"当前|今天|昨日|昨天|实时|今日|最新", instruction)

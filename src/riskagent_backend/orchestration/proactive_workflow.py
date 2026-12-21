@@ -406,6 +406,7 @@ class ProactiveBackEndWorkflow:
 
             # ===== Step 3: Planning (Orchestrator + Critic + Replan) =====
             await run_planning_stage(
+                alert_host=getattr(self, "_alert_host", None),
                 state=state,
                 orchestrator_agent=self._orchestrator_agent,
                 critic_agent=self._critic_agent,

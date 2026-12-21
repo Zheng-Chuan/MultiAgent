@@ -10,8 +10,9 @@ import re
 from time import time
 from typing import Callable
 
-from riskagent_backend.orchestration.alert_host import AlertHost, Session
-from riskagent_backend.services.alert_preflight import HistoricalBook, fingerprint
+from riskagent_backend.orchestration.alert_host import AlertHost, Session, matches_scope
+from riskagent_backend.orchestration.alert_continuation import requested_goal
+from riskagent_backend.services.alert_preflight import HistoricalBook, fingerprint, prepare
 
 
 @dataclass(frozen=True)
@@ -43,11 +44,45 @@ class EventSessions:
     authenticate: Callable[[str, str, str], Session | None]
     lookup: Callable[[str, str, str], tuple[EventContext, ...]]
 
+    # This separate, read-only identity port cannot register a graph step.
+    planning_authenticate: Callable[[str, str], Session | None] | None = None
+
+    def planning_hint(self, task: dict) -> str | None:
+        if self.planning_authenticate is None:
+            return None
+        owner, task_id = task.get("session_id"), task.get("task_id")
+        if not all(type(x) is str and x.strip() for x in (owner, task_id)):
+            return None
+        key = (owner, task_id, "unbound")
+        auth = self._resolve(key, self.planning_authenticate(owner, task_id))
+        payload = task.get("payload", task)
+        if not auth or not isinstance(payload, dict) or auth.parent_digests:
+            return None
+        if payload.get("content") != auth.instruction or task.get("content", auth.instruction) != auth.instruction:
+            return None
+        ctx = payload.get("context", {})
+        if not isinstance(ctx, dict) or any(k in ctx and ctx[k] != v for k, v in auth.fields.items()):
+            return None
+        goal = requested_goal(auth.instruction)
+        if goal not in ("request", "write") or auth.fields["as_of"] == "current":
+            return None
+        proposal = prepare(dict(task_id=task_id, context=auth.fields), history=auth.book)
+        if proposal["decision"] == "ready" and matches_scope(auth, proposal):
+            # Never pass evidence, operator credentials, a grant or a draft command.
+            return goal
+        return None
+
     def __call__(self, owner: str, task_id: str, step_id: str) -> Session | None:
         key = (owner, task_id, step_id)
         if not all(type(x) is str and x.strip() for x in (*key, self.issuer)):
             return None
-        session = self.authenticate(*key)
+        if step_id.strip().casefold() == "unbound":
+            return None
+        return self._resolve(key, self.authenticate(*key))
+
+    def _resolve(self, key, session) -> Session | None:
+        if type(self.issuer) is not str or not self.issuer.strip():
+            return None
         now = time()
         if (
             not session
@@ -117,4 +152,7 @@ class EventSessions:
         """Require a host-supplied revocation fence at the integration boundary."""
         if not callable(dispatch_guard):
             raise ValueError("dispatch guard is required")
-        return AlertHost(path, load=self, review=review, dispatch_guard=dispatch_guard)
+        return AlertHost(
+            path, load=self, review=review, dispatch_guard=dispatch_guard,
+            planning_hint=self.planning_hint,
+        )

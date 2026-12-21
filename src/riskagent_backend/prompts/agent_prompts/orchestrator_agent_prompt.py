@@ -18,11 +18,7 @@ Skill usage:
 Return only valid JSON with keys:
 - schema_version: "orchestrator_output.v1"
 - intent: object with type, confidence, slots
-- plan_steps: list of step objects with kind, step_id, reason, target_agent/instruction and depends_on
-  (array of direct input step IDs). Each analysis delegate consuming tool results MUST list
-  all required read steps in depends_on. Only those outputs are visible. A position in this
-  list or a reference in the instruction creates no dependency. Parallelize independent
-  reads with empty depends_on. Never attach unrelated inputs or grant write authority.
+- plan_steps: list of step objects with kind, step_id, reason, target_agent/instruction, depends_on (direct input step IDs only)
 - commands: list or null
 - evidence: object
 

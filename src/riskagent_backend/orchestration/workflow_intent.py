@@ -30,7 +30,8 @@ async def recognize_intent_and_retrieve_memory(
     intent_agent: Any,
     runtime_task_store: Any,
     memory_store: Any,
-) -> None:
+    alert_host: Any = None,
+) -> dict | None:
     """Step 2: Intent Recognition & Memory Retrieval."""
     task = state.task
     # 意图识别阶段不应受预注入记忆影响
@@ -52,6 +53,13 @@ async def recognize_intent_and_retrieve_memory(
     await runtime_task_store.set_current_agent(task_id=state.task_id, agent_id="orchestrator")
 
     state.intent_result = intent_result
+    # Existing resumptions and authenticated tickets have their own source of
+    # scope. Never substitute model slots or similar events for missing data.
+    if alert_host is None and not state.resume_request:
+        from .alert_intake import unresolved_alert, pause_before_planning
+        missing = unresolved_alert(task, intent_result.output)
+        if missing:
+            return await pause_before_planning(state, runtime_task_store, missing)
     planning_memory = {"hits": [], "summary": {}}
     if state.memory_enabled:
         try:

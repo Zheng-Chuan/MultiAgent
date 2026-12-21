@@ -396,12 +396,14 @@ class ProactiveBackEndWorkflow:
             if early_result is not None:
                 return early_result
             # ===== Step 2: Intent Recognition & Memory Retrieval =====
-            await recognize_intent_and_retrieve_memory(
-                state=state,
+            pause = await recognize_intent_and_retrieve_memory(
+                state=state, alert_host=getattr(self, "_alert_host", None),
                 intent_agent=self._intent_agent,
                 runtime_task_store=runtime_task_store,
                 memory_store=memory_store,
             )
+            if pause is not None:
+                return pause
             task = state.task
 
             # ===== Step 3: Planning (Orchestrator + Critic + Replan) =====

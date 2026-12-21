@@ -48,12 +48,13 @@ def _prompt_json(value: Any) -> str:
 
 
 # Plan generation and review must use the same vocabulary.
-_PLAN_TOOL_NAMES = ", ".join(json.dumps(name) for name in (
+_PLAN_TOOLS = (
     "submit_alerts", "write_alert", "get_service_metrics", "collect_metrics",
     "mysql_health", "chroma_health", "kafka_lag", "query_all_positions",
     "query_positions_by_trader", "query_positions_by_desk", "calculate_total_delta",
     "monitor_desk_exposure", "search_similar_alerts", "get_recent_alerts", "skill_view",
-))
+)
+_PLAN_TOOL_NAMES = ", ".join(json.dumps(name) for name in _PLAN_TOOLS)
 
 
 def _use_control_plane_react() -> bool:
@@ -400,15 +401,15 @@ class ProactiveOrchestratorAgent(BaseProactiveAgent):
         if isinstance(ctx.get("event_context"), dict):
             summarized_context["event_context"] = ctx["event_context"]
 
+        from riskagent_backend.orchestration.tool_inputs import available_reads
+        choices = available_reads(_PLAN_TOOLS, task, summarized_context["skills_summary"])
         prompt = f"""Task: {_prompt_json(task)}
 Context: {_prompt_json(summarized_context)}
 
 Return compact JSON per system schema. Preserve all requested operations and dependencies. Include evidence.fields listing referenced fields.
-Every step needs kind, step_id and a short reason. Set depends_on to all required direct input step IDs.
-- If evidence is gathered by tools, each dependent analyst must consume the relevant reads explicitly.
-- Independent reads and analyses may execute in parallel. Preserve all approval boundaries.
+Every step needs kind, step_id and a short reason. For evidence-based analysis list only required reads in depends_on.
 - delegate target_agent ONLY "system_engineer" or "risk_analyst".
-- tool_call requires params from task and tool_name ONLY from {_PLAN_TOOL_NAMES}.
+- tool_call requires params from task and tool_name ONLY from {_prompt_json(choices)}.
 - Recent alerts require get_recent_alerts (integer limit 1-100, default 10). Use get_service_metrics for health, search_similar_alerts only for semantic similarity.
 - For has_side_effect=true alert writes or approval requests, use governed write_alert with alert dict and reason in params, WITHOUT pre-approval, then finalize for HITL.
 - No ask_human in autonomous monitoring."""

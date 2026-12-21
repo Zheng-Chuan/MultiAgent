@@ -80,7 +80,7 @@ class AlertJournal:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
-    def pause(self, *, task, step_id, missing, completed, receipts, ttl=1800, parents=None):
+    def pause(self, *, task, step_id, missing, completed, receipts, ttl=1800, parents=None, event_scope=None):
         payload = task.get("payload") or task
         owner = task.get("session_id")
         if not owner or not task.get("task_id") or not payload.get("content"):
@@ -102,6 +102,8 @@ class AlertJournal:
             terminal=None,
             events=[],
         )
+        if event_scope is not None:
+            state["event_scope"] = event_scope
         token = secrets.token_urlsafe(24)
         with self._transaction() as db:
             db.execute(
@@ -126,7 +128,7 @@ class AlertJournal:
             state.pop("parents", None)
             return state
 
-    def resume_from_events(self, token, *, owner, sessions, ledger, review, dispatch_guard):
+    def resume_from_events(self, token, *, owner, sessions, ledger, review, dispatch_guard, event_scope=None, cancelled=None):
         """Continue the exact interrupted step from a trusted event, never a model patch.
 
         Bind before external review. No SQLite lock crosses the network. The host
@@ -139,6 +141,8 @@ class AlertJournal:
             raise ValueError("trusted service ports required")
         with self._transaction() as db:
             saved = self._load(db, token, owner)
+        if saved.get("event_scope") != event_scope:
+            return blocked("context_conflict")
         if saved["terminal"]:
             return blocked("stale_or_replayed")
         if time.time() >= saved["expires"]:
@@ -181,7 +185,7 @@ class AlertJournal:
         host = AlertHost(ledger, load=reload, review=review, dispatch_guard=dispatch_guard)
         task = dict(task_id=task_id, session_id=owner, content=saved["request"],
                     context=saved["fields"])
-        result = host.execute(task, step_id, parents)
+        result = host.execute(task, step_id, parents, cancelled=cancelled)
         result.update(task_id=task_id, step_id=step_id,
                       write_verified=result.get("verified") is True
                       and result["decision"] in {"completed", "replayed"})
@@ -206,7 +210,7 @@ class AlertJournal:
             s = self._load(db, token, owner)
             if s["terminal"]:
                 return {**s["terminal"], "closed": True}
-            if s.get("event_binding"):
+            if s.get("event_binding") or s.get("event_scope"):
                 raise PermissionError("event-bound turn")
             if s["goal"] is not None and s["goal"] != goal:
                 raise PermissionError("cannot change goal")

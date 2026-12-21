@@ -233,6 +233,10 @@ async def call_critic_review(
 def _include_alert_hint(context, task, host):
     """Only a host service may add this field. Refresh on each new plan."""
     context.pop("host_alert", None)
+    pending = getattr(host, "pending_step", None)
+    if callable(pending) and pending(task):
+        context["host_alert"] = "resume"
+        return
     preview = getattr(host, "planning_hint", None)
     if callable(preview):
         try:
@@ -306,8 +310,25 @@ def _restore_identity(task, output, host):
         bind_pending_step(output, step)
 
 
+def _matches_alert_plan(context, output):
+    if not _has_alert_step(output):
+        return False
+    if context["host_alert"] != "resume":
+        return True
+    # Pending holds are advertised only for a fully bound root operation.
+    # A planner may propose a different dependency graph. Never erase it.
+    graph = output.get("task_graph") or output
+    action = next(n for n in graph["nodes"] if n.get("tool_name") == "write_alert")
+    key = action.get("step_id")
+    return not any(
+        n.get("parent_id") or n.get("depends_on")
+        for n in graph["nodes"] + (output.get("plan_steps") or [])
+        if n.get("step_id") == key
+    ) and not any(e.get("to_step_id") == key for e in graph.get("edges") or [])
+
+
 def _check_alert_plan(context, output, review):
-    if not context.get("host_alert") or _has_alert_step(output):
+    if not context.get("host_alert") or _matches_alert_plan(context, output):
         return
     # Use the existing one-shot replan. Never manufacture an execution step.
     issues = review.get("issues")
@@ -466,7 +487,7 @@ async def run_planning_stage(
             _ensure_governed_side_effect_step(task=task, plan_output=state.active_task_graph)
             route_method(task, state.active_task_graph)
             _restore_identity(task, state.active_task_graph, alert_host)
-            if plan_context.get("host_alert") and not _has_alert_step(state.active_task_graph):
+            if plan_context.get("host_alert") and not _matches_alert_plan(plan_context, state.active_task_graph):
                 raise RuntimeError("GOVERNED_ALERT_STEP_MISSING_OR_AMBIGUOUS")
             await sync_planned_task_graph(
                 runtime_task_store=runtime_task_store,

@@ -17,9 +17,14 @@ Separate mandatory controls from the underlying operation:
   investigation plan, choose analyze even if the process continues from a saved checkpoint.
   Resume, memory, interrupted steps and restart are workflow context. Use recover only
   when the objective itself is to restore a service, retry a failed operation or resume
-  a suspended transaction. Never interpret reading prior state as an operational repair.
+  a suspended transaction. If a live operation failed and the user asks to change
+  strategy and carry it forward, the next deliverable is operational recovery
+  (replanned_operation). This also applies when the interrupted work is diagnostic.
+  A request for a written plan or retrospective alone is analysis. Never interpret
+  reading prior state as an operational repair.
   For analyze and recover, include slots.deliverable as one of analysis_report,
-  restored_service, retried_operation, resumed_transaction. Classify what the user
+  restored_service, retried_operation, replanned_operation, resumed_transaction.
+  Classify what the user
   should receive when the task succeeds. For example, resuming an audit to finish
   a written assessment yields analysis_report. Reconnecting a broken feed to
   restore service yields restored_service.

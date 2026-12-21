@@ -2,6 +2,7 @@ name: CI/CD Pipeline
 
 on:
   push:
+    tags: ["dev-r14.*", "v[0-9]+.[0-9]+.[0-9]+"]
     branches: [main, 'feat/risk-platform-*']
   pull_request:
     branches: [main]
@@ -48,7 +49,7 @@ jobs:
     name: Build & Push Image (ghcr.io)
     needs: test
     # A [no release] push runs CI without publishing an image.
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.head_commit.message != '' && !contains(github.event.head_commit.message, '[no release]')
+    if: (github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.head_commit.message != '' && !contains(github.event.head_commit.message, '[no release]')) || (github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -68,6 +69,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push linux/amd64 image
+        id: publish
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -76,28 +78,42 @@ jobs:
           push: true
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.sha_tag }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
           labels: |
-            org.opencontainers.image.source=https://github.com/Zheng-Chuan/RiskAgent-BackEnd
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.source=https://github.com/Zheng-Chuan/MultiAgent
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Verify registry digest for versioned releases
+        if: github.ref_type == 'tag'
+        env:
+          IMAGE: ghcr.io/zheng-chuan/riskagent-backend
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          manifest=$(docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME")
+          test "$(awk '$1 == "Digest:" {print $2; exit}' <<< "$manifest")" = "$DIGEST"
+          echo "Verified $IMAGE@$DIGEST" | tee -a "$GITHUB_STEP_SUMMARY"
+
       # --- Optional kind deploy (only when repo var DEPLOY_TARGET == 'kind') ---
       - name: Create kind cluster
-        if: vars.DEPLOY_TARGET == 'kind'
+        if: github.ref == 'refs/heads/main' && vars.DEPLOY_TARGET == 'kind'
         uses: helm/kind-action@v1
         with:
           version: v0.24.0
           cluster_name: ci-test
           wait: 60s
       - name: Build local image for kind
-        if: vars.DEPLOY_TARGET == 'kind'
+        if: github.ref == 'refs/heads/main' && vars.DEPLOY_TARGET == 'kind'
         run: docker build -t riskagent/backend:${{ steps.meta.outputs.sha_tag }} -f Dockerfile .
       - name: Load Docker image to kind
-        if: vars.DEPLOY_TARGET == 'kind'
+        if: github.ref == 'refs/heads/main' && vars.DEPLOY_TARGET == 'kind'
         run: kind load docker-image riskagent/backend:${{ steps.meta.outputs.sha_tag }} --name ci-test
       - name: Deploy via Helm
-        if: vars.DEPLOY_TARGET == 'kind'
+        if: github.ref == 'refs/heads/main' && vars.DEPLOY_TARGET == 'kind'
         run: |
           helm upgrade --install riskagent deploy/k8s/ \
             -f deploy/k8s/values-ci.yaml \
@@ -105,9 +121,9 @@ jobs:
             --set image.pullPolicy=Never \
             --create-namespace -n riskagent
       - name: Wait for pods ready
-        if: vars.DEPLOY_TARGET == 'kind'
+        if: github.ref == 'refs/heads/main' && vars.DEPLOY_TARGET == 'kind'
         continue-on-error: true
         run: kubectl wait --for=condition=ready pods -l component=mcp-server -n riskagent --timeout=600s
       - name: Show pod status
-        if: always() && vars.DEPLOY_TARGET == 'kind'
+        if: always() && github.ref == 'refs/heads/main' && vars.DEPLOY_TARGET == 'kind'
         run: kubectl get pods -n riskagent -o wide

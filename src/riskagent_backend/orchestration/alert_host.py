@@ -52,6 +52,25 @@ def blocked(reason, **details):
     return dict(decision=reason, **details)
 
 
+def matches_scope(auth, proposal):
+    instruction = auth.instruction
+    # An explicit desk/date in prose must never silently drift to a
+    # different single candidate. Relative dates require host resolution.
+    desk = proposal["alert"]["desk"]
+    day = proposal["evidence"]["as_of"]
+    named = {
+        s["desk"]
+        for s in auth.book.snapshots
+        if re.search(
+            rf"(?<![A-Za-z0-9]){re.escape(s['desk'])}(?![A-Za-z0-9])",
+            instruction,
+            re.I,
+        )
+    }
+    dates = set(re.findall(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", instruction))
+    return not (named - {desk} or dates - {day})
+
+
 class AlertHost:
     def __init__(
         self,
@@ -60,6 +79,8 @@ class AlertHost:
         load: Callable[[str, str, str], Session | None],
         review: Callable[[dict], Review | None],
         dispatch_guard=nullcontext,
+        planning_hint: Callable[[dict], str | None] | None = None,
+        planned_step: Callable[[dict], str | None] | None = None,
     ):
         if not path.is_absolute() or path.is_symlink():
             raise ValueError("expected a private absolute path")
@@ -68,6 +89,8 @@ class AlertHost:
         # Service adapters may lock their authorization records here. Every
         # revocation writer must participate in the same locking protocol.
         self.dispatch_guard = dispatch_guard
+        self.planning_hint = planning_hint
+        self.planned_step = planned_step
         with closing(sqlite3.connect(path)) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS requests (task TEXT PRIMARY KEY, binding TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL)"
@@ -76,6 +99,35 @@ class AlertHost:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS frozen (task TEXT PRIMARY KEY, snapshot TEXT NOT NULL)"
             )
+
+    def pending_step(self, task):
+        """Read-only planning hint. Only execute can consume a waiting authorization."""
+        task_id, owner = task.get("task_id"), task.get("session_id")
+        text = (task.get("payload") or task).get("content")
+        if not all(isinstance(x, str) and x.strip() for x in (task_id, owner, text)):
+            return None
+        if requested_goal(text) != "resume":
+            return None
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT snapshot FROM requests JOIN frozen USING(task) "
+                "WHERE task=? AND state='waiting' AND expires>?",
+                (task_id, time.time()),
+            ).fetchone()
+        if not row:
+            return None
+        frozen = json.loads(row[0])
+        step = frozen.get("step_id")
+        if not isinstance(step, str) or not step.strip() or frozen.get("parents") != {}:
+            return None
+        auth = self.load(owner, task_id, step)
+        if (
+            not auth or auth.expires <= time.time() or auth.instruction != text
+            or auth.parent_digests or auth.revision != frozen.get("revision")
+            or fingerprint([owner, auth.subject, step]) != frozen["principal"]
+        ):
+            return None
+        return step
 
     def _claim(self, task_id, key, resume, expires, snapshot):
         # One winner across processes, including after reconnect. An old
@@ -200,21 +252,7 @@ class AlertHost:
                 proposal["sources"][field_name] = auth.field_source
         if proposal["decision"] != "awaiting_approval":
             return proposal
-        # An explicit desk/date in prose must never silently drift to a
-        # different single candidate. Relative dates require host resolution.
-        desk = proposal["alert"]["desk"]
-        day = proposal["evidence"]["as_of"]
-        named = {
-            s["desk"]
-            for s in auth.book.snapshots
-            if re.search(
-                rf"(?<![A-Za-z0-9]){re.escape(s['desk'])}(?![A-Za-z0-9])",
-                instruction,
-                re.I,
-            )
-        }
-        dates = set(re.findall(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", instruction))
-        if named - {desk} or dates - {day}:
+        if not matches_scope(auth, proposal):
             return blocked("context_conflict")
         if (
             re.search(r"当前|今天|昨日|昨天|实时|今日|最新", instruction)
@@ -249,6 +287,9 @@ class AlertHost:
             expiry,
             dict(
                 pending=dialogue._pending,
+                step_id=step_id,
+                parents=auth.parent_digests,
+                revision=auth.revision,
                 principal=fingerprint([owner, auth.subject, step_id]),
                 instruction=instruction,
             ),

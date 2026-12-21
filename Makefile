@@ -4,7 +4,7 @@ IMAGE_TAG ?= latest
 K8S_NAMESPACE ?= riskagent
 
 help:
-	@echo "RiskAgent-BackEnd Development Commands"
+	@echo "MultiAgent Development Commands"
 	@echo "====================================="
 	@echo "make install          - Install Python dependencies"
 	@echo "make build            - Build Docker images"
@@ -116,7 +116,7 @@ check-llm:
 
 setup-mcp:
 	@echo "=================================="
-	@echo "RiskAgent-BackEnd Setup"
+	@echo "MultiAgent Setup"
 	@echo "=================================="
 	@echo "Building Docker images..."
 	docker compose build

@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import logging
 import time
 from typing import Any, Optional
@@ -96,7 +95,7 @@ class ProactiveBackEndWorkflow:
         self._alert_host = alert_host
         self._intent_agent = ProactiveIntentAgent()
         self._orchestrator_agent = ProactiveOrchestratorAgent(hosted_alerts=alert_host is not None)
-        self._critic_agent = ProactiveCriticAgent()
+        self._critic_agent = ProactiveCriticAgent(hosted_alerts=alert_host is not None)
         self._engineer_agent = ProactiveSystemEngineerAgent()
         self._analyst_agent = ProactiveRiskAnalystAgent()
         self._message_bus = get_message_bus()
@@ -396,16 +395,19 @@ class ProactiveBackEndWorkflow:
             if early_result is not None:
                 return early_result
             # ===== Step 2: Intent Recognition & Memory Retrieval =====
-            await recognize_intent_and_retrieve_memory(
-                state=state,
+            pause = await recognize_intent_and_retrieve_memory(
+                state=state, alert_host=getattr(self, "_alert_host", None),
                 intent_agent=self._intent_agent,
                 runtime_task_store=runtime_task_store,
                 memory_store=memory_store,
             )
+            if pause is not None:
+                return pause
             task = state.task
 
             # ===== Step 3: Planning (Orchestrator + Critic + Replan) =====
             await run_planning_stage(
+                alert_host=getattr(self, "_alert_host", None),
                 state=state,
                 orchestrator_agent=self._orchestrator_agent,
                 critic_agent=self._critic_agent,

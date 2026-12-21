@@ -459,7 +459,12 @@ def test_event_directory_binds_time_owner_source_and_evidence(tmp_path):
     )
     session = replace(session, instruction="请恢复任务并写入告警")
     task["payload"]["content"] = session.instruction
+    assert host.pending_step(task) == "alert"
+    assert host.pending_step(dict(task, session_id="another")) is None
+    assert host.pending_step(dict(task, task_id="unknown")) is None
+    assert host.pending_step(dict(task, payload={"content": "写入告警"})) is None
     entries = (replace(event, event_id="replacement"),)
+    assert host.pending_step(task) is None
     assert host.execute(task, "alert", {})["decision"] == "stale_or_replayed"
 
 
@@ -560,3 +565,161 @@ def test_hosted_route_never_substitutes_authority(tmp_path, monkeypatch):
         monkeypatch.setitem(tool_registry._TOOL_REGISTRY, "write_alert", invalid)
         assert "rbac_denied" in run()["task_graph_execution"]["errors"]
     assert len(attempts) == 1
+
+
+def test_read_only_event_preview_cannot_bind_or_approve(tmp_path):
+    from dataclasses import replace
+    from threading import RLock
+    from riskagent_backend.orchestration.alert_context import (
+        EventContext, EventSessions, Session, evidence_digest,
+    )
+    from riskagent_backend.orchestration.workflow_planning import (
+        _check_alert_plan, _include_alert_hint,
+    )
+
+    now = int(time.time())
+    instruction = "在需要写告警时先解释原因，再请求人工批准后执行"
+    auth = Session("user", instruction, now + 300, frozenset({"FX", "EQ"}), book("FX", "EQ"), ())
+    event = EventContext(
+        "issuer", "evt", auth.subject, "owner", "job", "unbound", now - 1,
+        now + 100, False, "FX", "abs_delta", "2025-02-01",
+        evidence_digest(auth.book, "FX", "2025-02-01"),
+    )
+    entries = (event,)
+    directory = EventSessions(
+        "issuer", lambda *_: auth, lambda *_: entries,
+        planning_authenticate=lambda owner, task: auth,
+    )
+    host = directory.host(tmp_path / "ledger", review=lambda _: 1/0, dispatch_guard=RLock)
+    task = dict(session_id="owner", task_id="job", payload=dict(content=instruction))
+    assert host.planning_hint(task) == "write"
+    assert directory("owner", "job", "unbound") is None
+    for step in ("unbound", "step_1"):
+        assert host.execute(task, step, {})["decision"] == "denied"
+    ctx = {}
+    _include_alert_hint(ctx, task, host)
+    assert ctx == {"host_alert": "write"}
+    review = {"ok": True}
+    _check_alert_plan(ctx, {"task_graph": {"nodes": [dict(kind="finalize")]}}, review)
+    assert not review["ok"]
+    review = {"ok": True}
+    node = dict(kind="tool_call", tool_name="write_alert")
+    _check_alert_plan(ctx, {"task_graph": {"nodes": [node]}}, review)
+    assert review["ok"]
+    for nodes in ([node, node], [dict(node, target_agent="risk_analyst")], [dict(node, kind="finalize")]):
+        review = {"ok": True}
+        _check_alert_plan(ctx, {"nodes": nodes}, review)
+        assert not review["ok"]
+    for entries in (
+        (), (event, event), (replace(event, revoked=True),), (replace(event, expires=now),),
+        (replace(event, subject="other"),), (replace(event, evidence_digest="wrong"),),
+        (replace(event, task_id="other"),), (replace(event, owner="other"),),
+        (replace(event, step_id="step_1"),),
+    ):
+        _include_alert_hint(ctx, {**task, "host_alert": "write"}, host)
+        assert "host_alert" not in ctx
+    entries = (event,)
+    assert replace(directory, planning_authenticate=None).planning_hint(task) is None
+    assert host.planning_hint(dict(task, payload=dict(content=instruction, context={"desk": "EQ"}))) is None
+    assert host.planning_hint(dict(task, content="other")) is None
+    for request, hint in (
+        ("请发起告警审批申请", "request"), ("如何写告警？", None),
+        ("请写入 EQ 告警", None), ("请写入 2025-01-01 告警", None),
+        ("请写入今天的告警", None), ("恢复执行告警写入", None),
+    ):
+        auth = replace(auth, instruction=request)
+        assert host.planning_hint(dict(task, payload={"content": request})) == hint
+    auth = replace(auth, instruction=instruction, book=book("FX", limit=20))
+    entries = (replace(event, evidence_digest=evidence_digest(auth.book, "FX", event.as_of)),)
+    assert host.planning_hint(task) is None
+
+
+def test_pending_identity_only_renames_an_unambiguous_root_write():
+    from copy import deepcopy
+    from riskagent_backend.orchestration.workflow_planning import bind_pending_step
+
+    write = dict(step_id="new", kind="tool_call", tool_name="write_alert", target_agent="manager")
+    end = dict(step_id="end", kind="finalize", parent_id="new")
+    plan = dict(task_graph=dict(nodes=[write, end], edges=[dict(from_step_id="new", to_step_id="end")]),
+                plan_steps=[write.copy(), end.copy()])
+    for delta in (dict(parent_id="read"), dict(tool_name="submit_alerts"),
+                  dict(target_agent="other"), dict(depends_on=["read"])):
+        invalid = deepcopy(plan)
+        invalid["task_graph"]["nodes"][0].update(delta)
+        assert not bind_pending_step(invalid, "frozen")
+    assert not bind_pending_step(plan, "end")
+    assert not bind_pending_step(plan, None)
+    blocked = deepcopy(plan)
+    blocked["task_graph"]["edges"].append(dict(from_step_id="read", to_step_id="new"))
+    assert not bind_pending_step(blocked, "frozen")
+    assert bind_pending_step(plan, "frozen")
+    assert plan["task_graph"]["edges"] == [dict(from_step_id="frozen", to_step_id="end")]
+    for nodes in (plan["plan_steps"], plan["task_graph"]["nodes"]):
+        assert nodes[0] == dict(write, step_id="frozen")
+        assert nodes[1]["parent_id"] == "frozen"
+    assert write["step_id"] == "new"
+
+
+def test_authenticated_continuation_fails_closed_and_rechecks(tmp_path):
+    from dataclasses import replace
+    from threading import RLock
+    import pytest
+    from riskagent_backend.orchestration.alert_context import (
+        EventContext, EventSessions, Session, evidence_digest,
+    )
+    from riskagent_backend.orchestration.alert_host import Review
+    from riskagent_backend.orchestration.alert_continuation import AlertJournal
+    from riskagent_backend.services.alert_preflight import fingerprint
+
+    now = int(time.time())
+    op = Operator("reviewer", frozenset({"FX"}), now + 600, b"o" * 32)
+    session = Session("analyst", "请核实后写入告警", now + 600, op.desks, book("FX"), (op,))
+    event = EventContext(
+        "limits", "e", session.subject, "owner", "task", "step", now, now + 600,
+        False, "FX", "abs_delta", "2025-02-01",
+        evidence_digest(session.book, "FX", "2025-02-01"),
+    )
+    events = ()
+    journal = AlertJournal(tmp_path / "journal")
+    parents = {"prior": {"source": "signed"}}
+
+    def start(ttl=600, **fields):
+        return journal.pause(task=dict(task_id="task", session_id="owner",
+                                       content=session.instruction, context=fields),
+                             step_id="step", missing=["desk"], completed=["prior"],
+                             receipts=[], parents=parents, ttl=ttl)
+
+    approvals = []
+    def revoke(app):
+        nonlocal events
+        approvals.append(app)
+        events = (replace(event, revoked=True),)
+        return Review(app["digest"], True, op.credential)
+
+    def resume(token, owner="owner"):
+        return journal.resume_from_events(
+            token, owner=owner, ledger=tmp_path / "ledger", review=revoke,
+            sessions=EventSessions("limits", lambda *_: session, lambda *_: events),
+            dispatch_guard=RLock,
+        )["decision"]
+
+    token = start()
+    with pytest.raises(PermissionError):
+        resume(token, "other")
+    assert resume(start(-1)) == "expired"
+    assert resume(token) == "needs_clarification"
+    events = (event, event)
+    assert resume(token) == "needs_clarification"
+    events = (event,)
+    assert resume(token) == "context_conflict"
+    session = replace(session, parent_digests={"prior": fingerprint(parents["prior"])})
+    assert resume(start(desk="EQ")) == "context_conflict"
+    assert not approvals
+    assert resume(token) == "revoked"
+    assert resume(token) == "stale_or_replayed"
+    assert len(approvals) == 1
+    assert "parents" not in journal.inspect(token, owner="owner")
+    events = (event,)
+    session = replace(session, instruction="只提交审批申请")
+    assert resume(start()) == "approval_requested"
+    assert len(approvals) == 1

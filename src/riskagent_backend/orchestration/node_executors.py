@@ -470,6 +470,14 @@ class NodeExecutor:
             return {"status": "completed", "output": {"summary": f"Delegate to '{target_agent}' degraded: agent not found", "degraded": True, "original_target": raw_target_agent or target_agent}}
         handler = self._delegate_handlers[target_agent]
         parent_ids = self._extract_direct_parent_ids(node, direct_parent_ids)
+        required = node.get("depends_on")
+        if required is not None and (
+            not isinstance(required, list)
+            or any(not isinstance(dep, str) or dep not in parent_ids
+                   or not isinstance(node_outputs.get(dep), dict) or not node_outputs[dep]
+                   for dep in required)
+        ):
+            return dict(status="failed", error="missing_declared_input", failure_classification="dependency")
         scoped_outputs = {
             dep_id: dict(node_outputs[dep_id])
             for dep_id in sorted(parent_ids)
@@ -489,7 +497,21 @@ class NodeExecutor:
         result = await handler(task=task, context=worker_context)
         result.meta = dict(result.meta or {})
         result.meta["agent_name"] = target_agent
-        return {"status": "completed" if result.ok else "failed", "output": result.output if isinstance(result.output, dict) else {}, "delegate_result": result, "output_ref": target_agent, "evidence": {"task_graph_step_id": step_id, f"{mode}_agent": target_agent, "requested_delegate_agent": raw_target_agent, "parent_step_ids": sorted(parent_ids)}, "error": None if result.ok else f"{mode}_failed:{target_agent}"}
+        output = result.output if isinstance(result.output, dict) else {}
+        error = output.get("error")
+        classification = {
+            "supplemental_read_failed": "supplemental_read_failed",
+            "worker_budget_timeout": "timeout",
+        }.get(error if isinstance(error, str) else None, "delegate")
+        return {
+            "status": "completed" if result.ok else "failed",
+            "output": output, "delegate_result": result, "output_ref": target_agent,
+            "input_sources": sorted(scoped_outputs),
+            "evidence": {"task_graph_step_id": step_id, f"{mode}_agent": target_agent,
+                         "requested_delegate_agent": raw_target_agent, "parent_step_ids": sorted(parent_ids)},
+            "error": None if result.ok else f"{mode}_failed:{target_agent}",
+            "failure_classification": None if result.ok else classification,
+        }
 
     async def _execute_analyze_node(
         self,

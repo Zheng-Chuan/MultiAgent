@@ -342,6 +342,7 @@ class TaskGraphExecutor:
                             token = AlertJournal(path).pause(
                                 task=task, step_id=step_id, missing=final_output.get("missing_fields", []),
                                 completed=completed, receipts=receipts,
+                                parents={k: node_outputs.get(k) for k in dependency_map.get(step_id, set())},
                             )
                             if token:
                                 final_output["continuation_id"] = token

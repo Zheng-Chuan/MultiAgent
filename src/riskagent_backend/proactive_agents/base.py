@@ -920,6 +920,19 @@ class BaseProactiveAgent:
                             "node": ctx["task_graph_node"],
                             "upstream_outputs": {key: parents[key] for key in sources},
                         })
+                    # An evidence-bound worker synthesizes only its direct parent
+                    # outputs. Further acquisition belongs to the parent plan.
+                    node = ctx["task_graph_node"]
+                    required = node.get("depends_on")
+                    if not required and node.get("kind") in ("delegate", "analyze"):
+                        required = ctx.get("parent_step_ids")
+                    if required:
+                        if not isinstance(required, list) or any(
+                            dep not in sources or not isinstance(parents[dep], dict)
+                            or not parents[dep] for dep in required
+                        ):
+                            raise ValueError("missing_declared_input")
+                        break
                     thought = "delegated_action"
                     observations = [s.step_id for s in react_steps if s.observation]
                     evidence = {"sources": sources, "data": {"observation_steps": observations}}
@@ -1252,7 +1265,8 @@ class BaseProactiveAgent:
         if assignment:
             from riskagent_backend.orchestration.tool_registry import delegated_reads
 
-            allowed = delegated_reads(self._name)
+            from riskagent_backend.orchestration.tool_inputs import available_reads
+            allowed = available_reads(delegated_reads(self._name), task)
             prompt = (
                 f"Role {self._name}. Permitted reads {allowed}. "
                 "At most one supplemental read is available. Request only the most important missing fact. "

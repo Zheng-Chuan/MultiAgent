@@ -80,6 +80,15 @@ def validate_task_graph(graph: dict[str, Any]) -> tuple[bool, list[str]]:
         elif is_non_empty_str(parent_id) and is_non_empty_str(step_id):
             dependency_map.setdefault(str(step_id), set()).add(str(parent_id))
 
+        parents = node.get("depends_on")
+        if parents is not None:
+            if not isinstance(parents, list) or any(
+                not is_non_empty_str(v) or v != v.strip() for v in parents
+            ):
+                errors.append("bad_task_graph_dependencies")
+            elif is_non_empty_str(step_id):
+                dependency_map.setdefault(step_id, set()).update(parents)
+
         if not is_non_empty_str(node.get("reason")):
             errors.append("bad_task_graph_reason")
 
@@ -118,6 +127,9 @@ def validate_task_graph(graph: dict[str, Any]) -> tuple[bool, list[str]]:
         if is_non_empty_str(step_id) and is_non_empty_str(parent_id) and str(parent_id) not in step_ids:
             errors.append("unknown_task_graph_parent_id")
 
+    if any(parents - step_ids for parents in dependency_map.values()):
+        errors.append("unknown_task_graph_dependency")
+
     if not any(error in {"bad_task_graph_nodes", "bad_task_graph_node"} for error in errors):
         if _has_cycle(step_ids=step_ids, dependency_map=dependency_map):
             errors.append("cyclic_task_graph")
@@ -146,6 +158,28 @@ def _has_cycle(*, step_ids: set[str], dependency_map: dict[str, set[str]]) -> bo
         if _visit(step_id):
             return True
     return False
+
+
+def _explicit_dependencies(nodes, edges):
+    """Make declared inputs schedulable. Never infer access from position or prose."""
+    merged = list(edges)
+    existing = {
+        (e.get("from_step_id"), e.get("to_step_id"))
+        for e in edges if isinstance(e, dict)
+        and isinstance(e.get("from_step_id"), str) and isinstance(e.get("to_step_id"), str)
+    }
+    for node in nodes:
+        parents = node.get("depends_on")
+        if not isinstance(parents, list):
+            continue
+        for parent in parents:
+            if not is_non_empty_str(parent):
+                continue
+            key = (parent, node["step_id"])
+            if key not in existing:
+                merged.append(dict(from_step_id=parent, to_step_id=node["step_id"], condition="always"))
+                existing.add(key)
+    return merged
 
 
 def build_task_graph_from_plan_steps(plan_steps: list[dict[str, Any]]) -> dict[str, Any]:
@@ -231,7 +265,7 @@ def build_task_graph_from_plan_steps(plan_steps: list[dict[str, Any]]) -> dict[s
     return {
         "schema_version": TASK_GRAPH_SCHEMA_VERSION,
         "nodes": nodes,
-        "edges": edges,
+        "edges": _explicit_dependencies(nodes, edges),
     }
 
 
@@ -322,6 +356,7 @@ def normalize_task_graph(graph: dict[str, Any], *, plan_steps: list[dict[str, An
                 )
             prior_step_ids.append(step_id)
 
+    normalized["edges"] = _explicit_dependencies(normalized["nodes"], normalized["edges"])
     return normalized
 
 
@@ -398,6 +433,8 @@ def append_replan_subgraph(
             node["parent_id"] = step_id_map.get(str(parent_id), f"{replan_step_id}_{parent_id}")
         else:
             node["parent_id"] = replan_step_id
+        if isinstance(node.get("depends_on"), list):
+            node["depends_on"] = [f"{replan_step_id}_{ref}" for ref in node["depends_on"]]
         node["replan_from_step_id"] = replan_step_id
         renamed_nodes.append(node)
 

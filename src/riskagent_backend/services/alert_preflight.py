@@ -160,8 +160,8 @@ class VerifiedApproval:
         )
 
 
-def prepare(task: dict, *, history: HistoricalBook | None = None) -> dict:
-    """A planner cannot assert a position, threshold, severity or authorization."""
+def missing_context(task: dict, *, history: HistoricalBook | None = None) -> list[str]:
+    """Pure prerequisite check shared by intake and the command boundary."""
     payload = task.get("payload") if isinstance(task.get("payload"), dict) else task
     ctx = payload.get("context")
     if not isinstance(ctx, dict):
@@ -179,9 +179,17 @@ def prepare(task: dict, *, history: HistoricalBook | None = None) -> dict:
     day = ctx.get("as_of")
     if day != "current" and (not isinstance(day, str) or history is None):
         missing.append("as_of")
+    return missing
+
+
+def prepare(task: dict, *, history: HistoricalBook | None = None) -> dict:
+    """A planner cannot assert a position, threshold, severity or authorization."""
+    missing = missing_context(task, history=history)
     if missing:
         return clarify(*missing)
-    desk = desk.strip()
+    payload = task.get("payload") if isinstance(task.get("payload"), dict) else task
+    desk = payload["context"]["desk"].strip()
+    day = payload["context"]["as_of"]
     trace = {}
     if day == "current":
         rows = positions_repository.fetch_positions_by_desk_for_monitoring(desk)

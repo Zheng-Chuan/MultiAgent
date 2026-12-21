@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RiskAgent-BackEnd 入口.
+"""MultiAgent 入口.
 
 此文件保持为薄入口, 便于:
 - 兼容历史导入: 测试仍可从 main 导入工具函数

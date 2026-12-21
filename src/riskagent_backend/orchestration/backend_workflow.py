@@ -8,8 +8,27 @@ from __future__ import annotations
 from typing import Any
 
 
-async def run_user_task(*, task: dict[str, Any], alert_host=None) -> dict[str, Any]:
-    """执行用户任务入口."""
+async def run_user_task(
+    *,
+    task: dict[str, Any],
+    alert_host=None,
+    event_directory=None,
+    journal=None,
+    continuation_id: str | None = None,
+) -> dict[str, Any]:
+    """Route an authenticated work order separately from ordinary user tasks.
+
+    Only the server injects service objects. No client field enables this route.
+    """
+    if event_directory is not None:
+        if alert_host is not None:
+            raise ValueError("choose one alert authority")
+        from .upstream import run_order
+
+        return await run_order(task, event_directory, journal, continuation_id)
+    if journal is not None or continuation_id is not None:
+        raise ValueError("event directory required for scoped continuations")
+
     from riskagent_backend.orchestration.proactive_workflow import (
         run_proactive_workflow,
     )
@@ -17,6 +36,28 @@ async def run_user_task(*, task: dict[str, Any], alert_host=None) -> dict[str, A
     if alert_host is not None:
         return await run_proactive_workflow(task=task, alert_host=alert_host)
     return await run_proactive_workflow(task=task)
+
+
+async def run_scoped_alert(*, task: dict[str, Any], directory) -> dict[str, Any]:
+    """Use an authenticated directory before invoking any planner or model.
+
+    An inconclusive lookup cannot fall back to unscoped dispatch. A resume
+    requires a matching original frozen operation and an unexpired ticket.
+    """
+    import asyncio
+    from copy import deepcopy
+
+    request = deepcopy(task)
+    host = await asyncio.to_thread(directory.bind, request)
+    if host is None:
+        return {
+            "status": "blocked",
+            "final_output": {
+                "decision": "needs_clarification",
+                "missing_fields": ["verified_event"],
+            },
+        }
+    return await run_user_task(task=request, alert_host=host)
 
 
 async def run_alert_ticket(*, host, owner: str, task_id: str, step_id: str):
@@ -67,4 +108,4 @@ async def start_from_event(
     )
 
 
-__all__ = ["run_user_task", "run_alert_ticket", "start_from_event"]
+__all__ = ["run_user_task", "run_scoped_alert", "run_alert_ticket", "start_from_event"]

@@ -18,7 +18,7 @@ Skill usage:
 Return only valid JSON with keys:
 - schema_version: "orchestrator_output.v1"
 - intent: object with type, confidence, slots
-- plan_steps: list of step objects with kind, step_id, reason, target_agent/instruction
+- plan_steps: list of step objects with kind, step_id, reason, target_agent/instruction, depends_on (direct input step IDs only)
 - commands: list or null
 - evidence: object
 

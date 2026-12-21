@@ -8,12 +8,12 @@ def run_proactive_workflow(*, task):
     return _run(task=task)
 
 
-def run_user_task(*, task):
+def run_user_task(*, task, **services):
     from riskagent_backend.orchestration.backend_workflow import (
         run_user_task as _run_user_task,
     )
 
-    return _run_user_task(task=task)
+    return _run_user_task(task=task, **services)
 
 
 def start_from_event(*, event, candidate_agents=None):

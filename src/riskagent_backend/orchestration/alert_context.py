@@ -55,6 +55,11 @@ class EventSessions:
             return None
         key = (owner, task_id, "unbound")
         auth = self._resolve(key, self.planning_authenticate(owner, task_id))
+        return self.verified_hint(task, auth)
+
+    @staticmethod
+    def verified_hint(task: dict, auth: Session | None) -> str | None:
+        task_id = task.get("task_id")
         payload = task.get("payload", task)
         if not auth or not isinstance(payload, dict) or auth.parent_digests:
             return None

@@ -299,7 +299,11 @@ def bind_pending_step(output, step):
 def _restore_identity(task, output, host):
     lookup = getattr(host, "pending_step", None)
     if callable(lookup) and isinstance(output, dict) and _has_alert_step(output):
-        bind_pending_step(output, lookup(task))
+        step = lookup(task)
+        planned = getattr(host, "planned_step", None)
+        if not step and callable(planned):
+            step = planned(task)
+        bind_pending_step(output, step)
 
 
 def _check_alert_plan(context, output, review):

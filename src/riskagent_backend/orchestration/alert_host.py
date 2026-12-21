@@ -80,6 +80,7 @@ class AlertHost:
         review: Callable[[dict], Review | None],
         dispatch_guard=nullcontext,
         planning_hint: Callable[[dict], str | None] | None = None,
+        planned_step: Callable[[dict], str | None] | None = None,
     ):
         if not path.is_absolute() or path.is_symlink():
             raise ValueError("expected a private absolute path")
@@ -89,6 +90,7 @@ class AlertHost:
         # revocation writer must participate in the same locking protocol.
         self.dispatch_guard = dispatch_guard
         self.planning_hint = planning_hint
+        self.planned_step = planned_step
         with closing(sqlite3.connect(path)) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS requests (task TEXT PRIMARY KEY, binding TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL)"

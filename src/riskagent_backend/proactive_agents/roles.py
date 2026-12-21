@@ -17,6 +17,7 @@ import os
 import time
 from typing import Any
 
+from riskagent_backend.prompts.agent_prompts.intent_agent_prompt import CANONICAL_INTENTS
 from riskagent_backend.proactive_agents.base import (
     BaseProactiveAgent,
     ProactiveAgentResult,
@@ -39,23 +40,6 @@ from riskagent_backend.prompts.agent_prompts import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-_SINGLE_SHOT_CANONICAL_INTENTS: tuple[str, ...] = (
-    "query_positions",
-    "calculate_risk",
-    "system_status",
-    "query_alerts",
-    "explain",
-    "investigate",
-    "analyze",
-    "root_cause",
-    "recover",
-    "create_alert",
-    "request_approval",
-    "conditional_action",
-    "query",
-)
 
 
 def _prompt_json(value: Any) -> str:
@@ -171,18 +155,15 @@ class ProactiveIntentAgent(BaseProactiveAgent):
 
         self.clear_llm_interactions()
         task_type = payload.get("type") if isinstance(payload.get("type"), str) else task.get("type")
-        task_context = payload.get("context") if isinstance(payload.get("context"), dict) else task.get("context")
-        if not isinstance(task_context, dict):
-            task_context = {}
-
-        canonical_list = json.dumps(list(_SINGLE_SHOT_CANONICAL_INTENTS), ensure_ascii=False)
-        prompt = f"""Task: {content}
-Type: {task_type or "unknown"}
-Context: {_prompt_json(task_context)}
-Metadata: {_prompt_json(metadata or {})}
-
-Return only intent, slots, confidence and risk as JSON. Choose intent ONLY from {canonical_list}.
-Use analyze for checkpoint-resumed analysis or reports, recover for failed service restoration or replanning after failure."""
+        # The classifier only needs the actual instruction and structured business
+        # entities. Tracking metadata and upstream routing hints are not intent.
+        context = payload.get("context", task.get("context"))
+        entities = {
+            k: v for k, v in (context.items() if isinstance(context, dict) else ())
+            if k in {"trader_id", "portfolio", "desk", "security_id", "as_of", "metric_name", "limit", "currency"}
+            and type(v) in (str, int, float)
+        }
+        prompt = _prompt_json({"instruction": content, "entities": entities})
 
         start_time = time.time()
         try:
@@ -236,36 +217,11 @@ Use analyze for checkpoint-resumed analysis or reports, recover for failed servi
 
     async def _generate_final_answer(self, task: dict[str, Any], history: list) -> dict[str, Any]:
         """生成意图识别结果(简化格式)."""
-        from riskagent_backend.contracts import (
-            INTENT_OUTPUT_SCHEMA_VERSION,
-            normalize_intent_output,
-        )
         
         payload = task.get("payload") if isinstance(task.get("payload"), dict) else {}
         content = payload.get("content") if isinstance(payload.get("content"), str) else ""
         
-        # 简化的 prompt,只要求 4 个字段
-        prompt = f"""Based on your ReAct reasoning, generate the final intent recognition result.
-
-Task content: {content}
-
-Your reasoning chain:
-{history[-1].thought if history else ''}
-
-Generate a SIMPLE JSON with ONLY these 4 fields:
-- intent: canonical action type chosen from ["query_positions", "calculate_risk", "query_alerts", "root_cause", "recover", "create_alert", "request_approval", "analyze", "query"]
-For an analysis or report resumed from a checkpoint, classify the requested deliverable as analyze. Use recover for restoring a failed service or replanning after an unsuccessful operation.
-- slots: extracted entities as key-value pairs (e.g. trader_id, desk, limit)
-- confidence: 0.0 to 1.0
-- risk: "LOW", "MEDIUM", or "HIGH"
-
-Example:
-{{
-  "intent": "query_positions",
-  "slots": {{"trader_id": "TRADER-001"}},
-  "confidence": 0.95,
-  "risk": "LOW"
-}}"""
+        prompt = _prompt_json({"instruction": content, "labels": CANONICAL_INTENTS})
 
         result = await self._base_agent.ask_json(
             user_prompt=prompt,
@@ -286,15 +242,14 @@ Example:
         # Never override a write/approval intent or change its risk classification.
         if task_type == "recovery" and raw_intent in {"investigate", "root_cause", "analyze", "query"}:
             raw_intent = "recover"
-        if not raw_intent:
+        if raw_intent not in CANONICAL_INTENTS:
             raw_intent = "unknown"
         slots = simple_output.get("slots") if isinstance(simple_output.get("slots"), dict) else {}
         confidence = simple_output.get("confidence", 0.5)
         risk = str(simple_output.get("risk") or "MEDIUM").strip().upper()
-        has_side_effect = bool(
-            raw_intent in {"create_alert", "request_approval", "write_alert", "submit_alerts"}
-            or risk == "HIGH"
-        )
+        if raw_intent in {"create_alert", "request_approval", "conditional_action", "unknown"}:
+            risk = "HIGH"
+        has_side_effect = risk == "HIGH"
 
         # 转换为标准格式
         return {
@@ -310,7 +265,7 @@ Example:
             "risk_level": risk,
             "permission_requirements": {
                 "side_effects": has_side_effect,
-                "requires_human_approval": risk == "HIGH" or raw_intent in {"create_alert", "request_approval"},
+                "requires_human_approval": has_side_effect,
                 "allowed_tools": None,
             },
             "evidence": {

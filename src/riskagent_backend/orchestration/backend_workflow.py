@@ -19,6 +19,24 @@ async def run_user_task(*, task: dict[str, Any], alert_host=None) -> dict[str, A
     return await run_proactive_workflow(task=task)
 
 
+async def run_scoped_alert(*, task: dict[str, Any], directory) -> dict[str, Any]:
+    """Use an authenticated directory before invoking any planner or model.
+
+    An inconclusive lookup cannot fall back to unscoped dispatch. A resume
+    requires a matching original frozen operation and an unexpired ticket.
+    """
+    import asyncio
+    from copy import deepcopy
+
+    request = deepcopy(task)
+    host = await asyncio.to_thread(directory.bind, request)
+    if host is None:
+        return {"status": "blocked", "final_output": {
+            "decision": "needs_clarification", "missing_fields": ["verified_event"],
+        }}
+    return await run_user_task(task=request, alert_host=host)
+
+
 async def run_alert_ticket(*, host, owner: str, task_id: str, step_id: str):
     """Dispatch a service-owned ticket, including recovery of an original hold.
 
@@ -67,4 +85,4 @@ async def start_from_event(
     )
 
 
-__all__ = ["run_user_task", "run_alert_ticket", "start_from_event"]
+__all__ = ["run_user_task", "run_scoped_alert", "run_alert_ticket", "start_from_event"]

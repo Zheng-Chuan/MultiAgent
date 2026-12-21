@@ -463,29 +463,55 @@ async def run_planning_stage(
                     agent_name="orchestrator",
                 )
             )
-            state.active_task_graph = append_replan_subgraph(
-                state.active_task_graph,
-                replan_result.output,
-                reason=build_replan_reason(state.critic_result.output),
-            )
+            if plan_context.get("host_alert"):
+                # No operation has run. The rejected graph is evidence, never a
+                # predecessor of the revised command. Keep both proposals in
+                # the audit trail but authorize only a fresh, reviewed graph.
+                _restore_identity(task, replan_result.output, alert_host)
+                if not _matches_alert_plan(replan_base, replan_result.output):
+                    raise RuntimeError("GOVERNED_ALERT_STEP_MISSING_OR_AMBIGUOUS")
+                recheck = await call_critic_review(
+                    critic_agent=critic_agent,
+                    task=task,
+                    orchestrator=replan_result.output,
+                )
+                if not recheck.ok or recheck.output.get("ok") is not True:
+                    raise RuntimeError("GOVERNED_ALERT_REPLAN_REJECTED")
+                state.active_task_graph = replan_result.output
+            else:
+                state.active_task_graph = append_replan_subgraph(
+                    state.active_task_graph,
+                    replan_result.output,
+                    reason=build_replan_reason(state.critic_result.output),
+                )
             await sync_planned_task_graph(
                 runtime_task_store=runtime_task_store,
                 task_id=task_id,
-                task_graph=dict(state.active_task_graph),
+                task_graph=dict(state.active_task_graph.get("task_graph") or state.active_task_graph)
+                if plan_context.get("host_alert") else dict(state.active_task_graph),
             )
             replan_details = {
                 "trigger": "critic_rejected",
                 "reason": build_replan_reason(state.critic_result.output),
                 "orchestrator_plan": replan_result.output,
             }
+            if plan_context.get("host_alert"):
+                replan_details["rejected_plan"] = state.orchestrator_result.output
+                replan_details["rejected_review"] = state.critic_result.output
+                state.orchestrator_result = replan_result
+                state.critic_result = recheck
             logger.info(
                 "[ProactiveWorkflow] Replan completed with %s nodes",
                 len(state.active_task_graph.get("nodes", [])) if isinstance(state.active_task_graph, dict) else 0,
             )
         if isinstance(state.active_task_graph, dict):
             from riskagent_backend.services.metric_method import route_method
-            _ensure_governed_side_effect_step(task=task, plan_output=state.active_task_graph)
-            route_method(task, state.active_task_graph)
+            if plan_context.get("host_alert"):
+                if not state.critic_result.ok or state.critic_result.output.get("ok") is not True:
+                    raise RuntimeError("GOVERNED_ALERT_REVIEW_INCOMPLETE")
+            else:
+                _ensure_governed_side_effect_step(task=task, plan_output=state.active_task_graph)
+                route_method(task, state.active_task_graph)
             _restore_identity(task, state.active_task_graph, alert_host)
             if plan_context.get("host_alert") and not _matches_alert_plan(plan_context, state.active_task_graph):
                 raise RuntimeError("GOVERNED_ALERT_STEP_MISSING_OR_AMBIGUOUS")

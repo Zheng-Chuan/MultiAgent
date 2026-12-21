@@ -28,8 +28,13 @@ Separate mandatory controls from the underlying operation:
   should receive when the task succeeds. For example, resuming an audit to finish
   a written assessment yields analysis_report. Reconnecting a broken feed to
   restore service yields restored_service.
-- request_approval is the next required handoff when the user asks to obtain human authorization,
-  including a conditional operation after approval. Preserve the condition in slots.
+- First identify the lifecycle of any governed operation. For an already suspended
+  transaction, continuing its outstanding approval and subsequent work is recover,
+  slots.deliverable=resumed_transaction. Approval remains mandatory. This applies
+  only if the original operation should continue, not when the user only asks for
+  permission, requests a report about an interruption or asks to explain recovery.
+- For a new operation, request_approval is the next handoff when the user asks to
+  obtain authorization, including conditional execution. Preserve the condition in slots.
 - create_alert is an explicit alert creation instruction. conditional_action is another action
   dependent on a business condition with no explicit approval handoff.
 These labels never grant approval. Mark potentially state-changing operations HIGH.

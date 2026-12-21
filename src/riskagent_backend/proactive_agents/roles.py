@@ -57,6 +57,27 @@ _PLAN_TOOLS = (
 _PLAN_TOOL_NAMES = ", ".join(json.dumps(name) for name in _PLAN_TOOLS)
 
 
+def _compile_alert_route(decision, service):
+    """Only a single-purpose route with no proposed commands or dependencies can compile."""
+    if service not in ("request", "write", "resume") or decision.get("route") != "alert_service":
+        return decision
+    if set(decision) != {"route", "reason"} or not isinstance(decision["reason"], str) or not decision["reason"].strip():
+        raise ValueError("Ambiguous service route")
+    # The service constructs all write arguments from its authenticated sources.
+    # This plan never carries a credential, grant, order ID or model-selected desk.
+    return dict(
+        schema_version="orchestrator_output.v1",
+        intent=dict(type=service, slots={}),
+        plan_steps=[
+            dict(step_id="alert_operation", kind="tool_call", target_agent="manager",
+                 tool_name="write_alert", params={}, reason=decision["reason"], depends_on=[]),
+            dict(step_id="alert_result", kind="finalize", reason="Return the verified service decision",
+                 depends_on=["alert_operation"]),
+        ],
+        evidence={"fields": ["task.payload.content", "context.host_alert"]},
+    )
+
+
 def _use_control_plane_react() -> bool:
     """控制面 Agent (Intent/Orchestrator/Critic) 是否启用多步 ReAct 循环."""
     return os.getenv("RISKAGENT_CONTROL_PLANE_REACT", "false").strip().lower() in {
@@ -309,6 +330,10 @@ class ProactiveOrchestratorAgent(BaseProactiveAgent):
         return ORCHESTRATOR_SYSTEM_PROMPT + (
             "\nThe server provides a governed alert service. A side-effect flag is optional. "
             "Only Context.host_alert indicates a verified historical limit breach. It is NOT approval. "
+            "One exception to the full plan schema applies when Context.host_alert is present "
+            "and the governed service handles every requested operation. In that case use the "
+            "compact alert_service route specified by the planner contract. Never use the "
+            "compact route if an independent user request would be omitted. "
             "For this service write_alert encapsulates historical lookup, scope checks, "
             "an explanation for the reviewer and the approval decision. It reads its own "
             "authenticated evidence. Plan it as one root tool_call (manager, empty params, "
@@ -410,7 +435,14 @@ class ProactiveOrchestratorAgent(BaseProactiveAgent):
         from riskagent_backend.orchestration.tool_inputs import available_reads
         choices = available_reads(_PLAN_TOOLS, task, summarized_context["skills_summary"])
         alert_contract = (
-            "- The host service supplies authoritative inputs to write_alert. Leave approval and business values unset."
+            """- A verified event is available. The server owns the historical risk snapshot,
+limit check, evidence explanation BEFORE review, approval request, original pending
+operation on resume, independent decision, conditional dispatch and receipt.
+When this service fully covers the request, return only {"route":"alert_service","reason":"..."}
+instead of free-form steps. Do not delegate or add redundant reads to reproduce those checks.
+When the user also requires an independent operation, other evidence or a separate
+deliverable, use the full plan schema and retain all such preconditions.
+Keep business fields, approval and credentials out of tool parameters."""
             if "host_alert" in summarized_context
             else "- For has_side_effect=true alert writes or approval requests, use governed write_alert with alert dict and reason in params, WITHOUT pre-approval, then finalize for HITL."
         )
@@ -434,7 +466,10 @@ Every step needs kind, step_id and a short reason. For evidence-based analysis l
             )
             latency_ms = int((time.time() - start_time) * 1000)
             output = normalize_orchestrator_output(
-                result.output if isinstance(result.output, dict) else {}
+                _compile_alert_route(
+                    result.output if isinstance(result.output, dict) else {},
+                    summarized_context.get("host_alert"),
+                )
             )
             usage = result.usage if isinstance(result.usage, dict) else {}
             tokens_used = int(usage.get("total_tokens") or 0)
@@ -523,7 +558,8 @@ class ProactiveCriticAgent(BaseProactiveAgent):
     - BDI 模型:维护评审标准信念
     """
     
-    def __init__(self) -> None:
+    def __init__(self, *, hosted_alerts: bool = False) -> None:
+        self._hosted_alerts = hosted_alerts
         super().__init__(
             name="critic",
             system_prompt=self._build_system_prompt(),
@@ -610,6 +646,15 @@ class ProactiveCriticAgent(BaseProactiveAgent):
         self.clear_llm_interactions()
         plan_steps = orchestrator.get("plan_steps", []) if isinstance(orchestrator, dict) else []
         commands = orchestrator.get("commands") if isinstance(orchestrator, dict) else None
+        write_policy = (
+            "The host owns write_alert parameters, computes the risk and breach using a verified "
+            "event, explains the evidence before requesting approval, and checks permissions again "
+            "before dispatch. Empty parameters are required. A request-only instruction stops at "
+            "submission. Resume requires the original waiting operation. Reject invented fields, "
+            "omitted independent user requirements, duplicated actions or changed approval terms."
+            if self._hosted_alerts
+            else "Verify alert and reason parameters for writes."
+        )
         prompt = f"""Task: {_prompt_json(task)}
 Plan steps: {_prompt_json(plan_steps)}
 Commands: {_prompt_json(commands)}
@@ -617,14 +662,15 @@ Commands: {_prompt_json(commands)}
 Return concise JSON per system schema. Cite each issue once.
 - delegate target_agent ONLY "system_engineer" or "risk_analyst".
 - tool_call tool_name ONLY {_PLAN_TOOL_NAMES}.
-- Verify required params including trader_id for trader queries, desk for desk queries, alert/reason for writes.
+- Verify required params including trader_id for trader queries, desk for desk queries.
+- {write_policy}
 - Set require_human_approval=true for has_side_effect=true or write_alert/submit_alerts. Pending approval alone does not invalidate a plan."""
 
         start_time = time.time()
         try:
             result = await self._base_agent.ask_json(
                 user_prompt=prompt,
-                fallback={
+                fallback=None if self._hosted_alerts else {
                     "schema_version": "critic_review.v1",
                     "ok": True,
                     "risk_level": "LOW",

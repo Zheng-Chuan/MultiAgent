@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import logging
 import time
 from typing import Any, Optional
@@ -96,7 +95,7 @@ class ProactiveBackEndWorkflow:
         self._alert_host = alert_host
         self._intent_agent = ProactiveIntentAgent()
         self._orchestrator_agent = ProactiveOrchestratorAgent(hosted_alerts=alert_host is not None)
-        self._critic_agent = ProactiveCriticAgent()
+        self._critic_agent = ProactiveCriticAgent(hosted_alerts=alert_host is not None)
         self._engineer_agent = ProactiveSystemEngineerAgent()
         self._analyst_agent = ProactiveRiskAnalystAgent()
         self._message_bus = get_message_bus()

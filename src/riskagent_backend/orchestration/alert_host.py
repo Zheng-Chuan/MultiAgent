@@ -98,6 +98,35 @@ class AlertHost:
                 "CREATE TABLE IF NOT EXISTS frozen (task TEXT PRIMARY KEY, snapshot TEXT NOT NULL)"
             )
 
+    def pending_step(self, task):
+        """Read-only planning hint. Only execute can consume a waiting authorization."""
+        task_id, owner = task.get("task_id"), task.get("session_id")
+        text = (task.get("payload") or task).get("content")
+        if not all(isinstance(x, str) and x.strip() for x in (task_id, owner, text)):
+            return None
+        if requested_goal(text) != "resume":
+            return None
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT snapshot FROM requests JOIN frozen USING(task) "
+                "WHERE task=? AND state='waiting' AND expires>?",
+                (task_id, time.time()),
+            ).fetchone()
+        if not row:
+            return None
+        frozen = json.loads(row[0])
+        step = frozen.get("step_id")
+        if not isinstance(step, str) or not step.strip() or frozen.get("parents") != {}:
+            return None
+        auth = self.load(owner, task_id, step)
+        if (
+            not auth or auth.expires <= time.time() or auth.instruction != text
+            or auth.parent_digests or auth.revision != frozen.get("revision")
+            or fingerprint([owner, auth.subject, step]) != frozen["principal"]
+        ):
+            return None
+        return step
+
     def _claim(self, task_id, key, resume, expires, snapshot):
         # One winner across processes, including after reconnect. An old
         # ledger entry without the original command is never reconstructed.
@@ -256,6 +285,9 @@ class AlertHost:
             expiry,
             dict(
                 pending=dialogue._pending,
+                step_id=step_id,
+                parents=auth.parent_digests,
+                revision=auth.revision,
                 principal=fingerprint([owner, auth.subject, step_id]),
                 instruction=instruction,
             ),

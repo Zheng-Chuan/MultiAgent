@@ -259,6 +259,49 @@ def _has_alert_step(output):
     )
 
 
+def bind_pending_step(output, step):
+    """Keep the identity of an isolated write on resume, without changing its data or dependencies."""
+    from copy import deepcopy
+
+    if not isinstance(step, str) or not step.strip() or not _has_alert_step(output):
+        return False
+    proposed = deepcopy(output)
+    graph = proposed.get("task_graph") or proposed
+    nodes = graph["nodes"]
+    write = next(n for n in nodes if n.get("tool_name") == "write_alert")
+    old = write.get("step_id")
+    edges = graph.get("edges") or []
+    plans = proposed.get("plan_steps") or []
+    if (
+        not isinstance(old, str) or not old.strip()
+        or sum(n.get("step_id") == old for n in nodes) != 1
+        or any(n.get("step_id") == step for n in nodes + plans)
+        or any(e.get("to_step_id") == old for e in edges)
+        or any(n.get("step_id") == old and (
+            n.get("parent_id") or n.get("depends_on")
+            or n.get("tool_name") not in (None, "write_alert")
+        ) for n in nodes + plans)
+    ):
+        return False
+    for node in nodes + plans:
+        for key in ("step_id", "parent_id"):
+            if node.get(key) == old:
+                node[key] = step
+        if isinstance(node.get("depends_on"), list):
+            node["depends_on"] = [step if v == old else v for v in node["depends_on"]]
+    for edge in edges:
+        if edge.get("from_step_id") == old:
+            edge["from_step_id"] = step
+    output.update(proposed)
+    return True
+
+
+def _restore_identity(task, output, host):
+    lookup = getattr(host, "pending_step", None)
+    if callable(lookup) and isinstance(output, dict) and _has_alert_step(output):
+        bind_pending_step(output, lookup(task))
+
+
 def _check_alert_plan(context, output, review):
     if not context.get("host_alert") or _has_alert_step(output):
         return
@@ -330,6 +373,7 @@ async def run_planning_stage(
                 agent_name="orchestrator",
             )
         )
+        _restore_identity(task, state.orchestrator_result.output, alert_host)
         await sync_planned_task_graph(
             runtime_task_store=runtime_task_store,
             task_id=task_id,
@@ -417,6 +461,7 @@ async def run_planning_stage(
             from riskagent_backend.services.metric_method import route_method
             _ensure_governed_side_effect_step(task=task, plan_output=state.active_task_graph)
             route_method(task, state.active_task_graph)
+            _restore_identity(task, state.active_task_graph, alert_host)
             if plan_context.get("host_alert") and not _has_alert_step(state.active_task_graph):
                 raise RuntimeError("GOVERNED_ALERT_STEP_MISSING_OR_AMBIGUOUS")
             await sync_planned_task_graph(

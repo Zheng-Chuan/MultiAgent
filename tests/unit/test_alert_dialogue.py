@@ -459,7 +459,12 @@ def test_event_directory_binds_time_owner_source_and_evidence(tmp_path):
     )
     session = replace(session, instruction="请恢复任务并写入告警")
     task["payload"]["content"] = session.instruction
+    assert host.pending_step(task) == "alert"
+    assert host.pending_step(dict(task, session_id="another")) is None
+    assert host.pending_step(dict(task, task_id="unknown")) is None
+    assert host.pending_step(dict(task, payload={"content": "写入告警"})) is None
     entries = (replace(event, event_id="replacement"),)
+    assert host.pending_step(task) is None
     assert host.execute(task, "alert", {})["decision"] == "stale_or_replayed"
 
 
@@ -627,3 +632,29 @@ def test_read_only_event_preview_cannot_bind_or_approve(tmp_path):
     auth = replace(auth, instruction=instruction, book=book("FX", limit=20))
     entries = (replace(event, evidence_digest=evidence_digest(auth.book, "FX", event.as_of)),)
     assert host.planning_hint(task) is None
+
+
+def test_pending_identity_only_renames_an_unambiguous_root_write():
+    from copy import deepcopy
+    from riskagent_backend.orchestration.workflow_planning import bind_pending_step
+
+    write = dict(step_id="new", kind="tool_call", tool_name="write_alert", target_agent="manager")
+    end = dict(step_id="end", kind="finalize", parent_id="new")
+    plan = dict(task_graph=dict(nodes=[write, end], edges=[dict(from_step_id="new", to_step_id="end")]),
+                plan_steps=[write.copy(), end.copy()])
+    for delta in (dict(parent_id="read"), dict(tool_name="submit_alerts"),
+                  dict(target_agent="other"), dict(depends_on=["read"])):
+        invalid = deepcopy(plan)
+        invalid["task_graph"]["nodes"][0].update(delta)
+        assert not bind_pending_step(invalid, "frozen")
+    assert not bind_pending_step(plan, "end")
+    assert not bind_pending_step(plan, None)
+    blocked = deepcopy(plan)
+    blocked["task_graph"]["edges"].append(dict(from_step_id="read", to_step_id="new"))
+    assert not bind_pending_step(blocked, "frozen")
+    assert bind_pending_step(plan, "frozen")
+    assert plan["task_graph"]["edges"] == [dict(from_step_id="frozen", to_step_id="end")]
+    for nodes in (plan["plan_steps"], plan["task_graph"]["nodes"]):
+        assert nodes[0] == dict(write, step_id="frozen")
+        assert nodes[1]["parent_id"] == "frozen"
+    assert write["step_id"] == "new"

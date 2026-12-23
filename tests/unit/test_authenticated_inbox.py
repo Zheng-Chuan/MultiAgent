@@ -121,3 +121,25 @@ async def test_eval_uses_same_intake_without_passing_labels(tmp_path, monkeypatc
     await run_workflow_runner({"payload": {"content": text, "context": {"scenario": "label"}},
                                "task_id": "benchmark-id"}, order=order)
     mock.assert_awaited_once_with(task={"payload": {"content": text}}, order=order)
+
+
+@pytest.mark.asyncio
+async def test_finalize_preserves_live_filing_without_fabricating_a_write(tmp_path):
+    from riskagent_backend.orchestration.task_graph_executor import TaskGraphExecutor
+    directory, _, task = fixture(tmp_path, "请只发起一笔风险审批申请")
+    host = directory.bind(task)
+    graph = dict(nodes=[
+        dict(kind="tool_call", tool_name="write_alert", step_id="desk-hold", target_agent="manager"),
+        dict(kind="finalize", step_id="report", instruction="生成短摘要"),
+    ], edges=[dict(from_step_id="desk-hold", to_step_id="report")])
+    result = await TaskGraphExecutor(delegate_handlers={}, alert_host=host).execute(
+        task=task, task_graph=graph,
+    )
+    assert result["status"] == "completed"
+    assert not result["receipts"]
+    outcome = result["final_output"]
+    assert outcome["decision"] == "approval_requested" and not outcome["executable"]
+    public = _build_result_payload(outcome)
+    with sqlite3.connect(host.path) as db:
+        assert db.execute("SELECT application_id FROM applications").fetchone()[0] == public["application_id"]
+    assert public["application_state"] == "submitted" and "binding" not in public

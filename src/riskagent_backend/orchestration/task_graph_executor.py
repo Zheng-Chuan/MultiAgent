@@ -137,7 +137,7 @@ class TaskGraphExecutor:
         remaining = {str(node["step_id"]): node for node in nodes}
         node_statuses = self._build_node_statuses(nodes=nodes, completed=completed, skipped=skipped)
         final_output: dict[str, Any] = {}
-        hosted_writes = []
+        hosted_outcomes = []
         status = "completed"
         failed_step_id: str | None = None
         blocked_step_id: str | None = None
@@ -319,8 +319,13 @@ class TaskGraphExecutor:
                     if isinstance(node_result.get("final_output"), dict):
                         final_output = node_result["final_output"]
                         if (self._alert_host is not None and node.get("kind") == "tool_call"
-                                and node.get("tool_name") == "write_alert" and node_result.get("receipt")):
-                            hosted_writes.append(final_output)
+                                and node.get("tool_name") == "write_alert"):
+                            filing = (node_result.get("tool_name") == "create_approval_request"
+                                      and final_output.get("decision") == "approval_requested"
+                                      and final_output.get("executable") is False
+                                      and (final_output.get("application") or {}).get("verified") is True)
+                            if node_result.get("receipt") or filing:
+                                hosted_outcomes.append(final_output)
                 elif node_result["status"] == "skipped":
                     skipped.add(step_id)
                 elif node_result["status"] == "stopped":
@@ -364,10 +369,10 @@ class TaskGraphExecutor:
             if should_stop or status == "failed":
                 break
 
-        # A generic finalize summary cannot replace the live host receipt.
+        # A generic summary must not replace a live command receipt or filing.
         # Never promote restored node outputs or conceal a downstream failure.
-        if status == "completed" and len(hosted_writes) == 1:
-            final_output = hosted_writes[0]
+        if status == "completed" and len(hosted_outcomes) == 1:
+            final_output = hosted_outcomes[0]
         if not final_output:
             final_output = self._build_fallback_final_output(task=task, delegate_results=delegate_results, receipts=receipts)
 

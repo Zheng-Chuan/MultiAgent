@@ -106,6 +106,7 @@ def _build_result_payload(final_output: dict[str, Any] | None) -> dict[str, Any]
                 and re.fullmatch("[a-f0-9]{32}", str(application.get("id", "")))):
             public["application_id"] = application["id"]
             public["application_state"] = "submitted"
+            public["summary"] = "审批申请已提交，告警尚未写入。"
         fields = final_output.get("missing_fields")
         if decision == "needs_clarification" and isinstance(fields, list):
             public["missing_fields"] = [v for v in fields if v in

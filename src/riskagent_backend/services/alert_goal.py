@@ -129,10 +129,8 @@ async def interpret_instruction(text):
         result = json.loads(extract_first_text(reply), object_pairs_hook=_unique_fields)
     except (ValueError, TimeoutError, LLMError, TypeError):
         return _record("uncertain", "invalid_response")
-    proposal = _delegation(result)
-    reason = _boundary(text, proposal)
-    goal = "uncertain" if reason else proposal["goal"]
-    return _record(goal, reason or "accepted", result if proposal else None)
+    goal, reason = resolve_mandate(text, result)
+    return _record(goal, reason, result if isinstance(result, dict) else None)
 
 
 def _unique_fields(pairs):
@@ -189,6 +187,39 @@ _NECESSITY = re.compile(
 )
 
 
+# A participle identifies prior state. Only remove it from the stop-word
+# check for a separately grounded recovery, never for a new operation.
+_PRIOR_PAUSE = re.compile(r"暂停(?=的[\u4e00-\u9fff]{0,8}(?:警报|预警|告警|原单|命令|操作))")
+
+
+def resolve_mandate(text, fields):
+    """Keep only independently attested actions when a condition mentions a write.
+
+    A candidate filing requires explicit delegation in both the model output
+    and the quoted text. A denied or ambiguous filing cannot fall back to a write.
+    """
+    proposal = _delegation(fields)
+    reason = _boundary(text, proposal)
+    if not reason:
+        return proposal["goal"], "accepted"
+    if not (
+        proposal and proposal["goal"] == "write" and fields["submit"] is True
+        and not fields["resume"] and proposal["condition"] in ("necessity", "breach", "none")
+    ):
+        return "uncertain", reason
+    full = "".join(text.split())
+    # The potential operation must occur only in the condition. In particular
+    # do not silently drop an instruction after approval, or a different actor.
+    remainder, predicates = _NECESSITY.subn("", full)
+    if (predicates != 1 or _EXECUTE.search(remainder) or _OTHER_ACTOR.search(full)
+            or re.search(r"续办|恢复|挂起|原单", full)):
+        return "uncertain", reason
+    filing = dict(proposal, goal="request")
+    if _boundary(text, filing) is None:
+        return "request", "filing_only"
+    return "uncertain", reason
+
+
 def _boundary(text, result):
     """Return an auditable, non-sensitive reason. Never log instructions or quotes."""
     if not isinstance(result, dict) or set(result) != {"goal", "quote", "condition"}:
@@ -231,7 +262,8 @@ def _boundary(text, result):
         if any(not _OTHER_ACTOR.search(m.group()) for m in _REVIEWED.finditer(full)):
             return "scope_mismatch"
         return None
-    if _NEGATE.search(full) or _OTHER_ACTOR.search(full) or re.search(
+    constraints = _PRIOR_PAUSE.sub("", full) if goal == "resume" else full
+    if _NEGATE.search(constraints) or _OTHER_ACTOR.search(full) or re.search(
         r"是否|仅|只|另行|自行|等待|再决定|再通知|保留|停下|待定|由我|由他|由其他|交给|无须", full
     ):
         return "execution_limited"
@@ -338,7 +370,7 @@ def resumes_pending_alert(instruction: str) -> bool:
     original command must still be found independently by the host.
     """
     text = "".join(instruction.split())
-    if not text or requested_goal(text) != "resume":
+    if not text or requested_goal(instruction) != "resume":
         return False
     if re.search(
         r"新建|另建|新开|另起|新的|新告警|重建|重新创建|演示|假如|举例|分析|解释|说明如何",
@@ -352,4 +384,6 @@ def resumes_pending_alert(instruction: str) -> bool:
             r"恢复.{0,16}(?:告警|预警|警报).{0,12}(?:挂起|暂停|中断|待处理|待审|原单|未完成|搁置)",
             text,
         )
+        or (_PRIOR_PAUSE.search(text) and _ALERT.search(text)
+            and re.search(r"恢复|续办", text))
     )

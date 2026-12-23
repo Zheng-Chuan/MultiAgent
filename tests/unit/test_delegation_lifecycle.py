@@ -177,3 +177,35 @@ def test_verified_commit_needs_the_original_vote_receipt_and_frozen_command(tmp_
         db.execute("UPDATE review_votes SET command_id='other'")
     assert not matches_order(host.path, ticket, session.instruction, result, "executed")
     assert not matches_order(host.path, ticket, session.instruction, missing, "approval_recorded")
+
+
+@pytest.mark.parametrize("text,submit,quote,expected", [
+    ("如需新增预警，请向财务主管申请批准。", True, "申请批准", "request"),
+    ("如需新增预警，请向财务主管申请批准。", False, "申请批准", "uncertain"),
+    ("如需新增预警，请向财务主管申请批准。", True, "新增预警", "uncertain"),
+    ("如需新增预警，请向财务主管申请批准。", True, "经理授权", "uncertain"),
+    ("如需执行报警操作，请暂不提交审批。", True, "提交审批", "uncertain"),
+    ("如需登记警报，请送审，确认后再执行。", True, "请送审", "uncertain"),
+    ("如需记录警报，请收到回函后报批。", True, "报批", "uncertain"),
+    ("如需创建告警，能否申请批准？", True, "申请批准", "uncertain"),
+])
+def test_filing_projection_requires_independent_grounding(text, submit, quote, expected):
+    from riskagent_backend.services.alert_goal import resolve_mandate
+
+    fields = dict(mode="operate", executor="agent", submit=submit, resume=False,
+                  condition="necessity", quote=quote)
+    goal, reason = resolve_mandate(text, fields)
+    assert goal == expected
+    if expected == "request":
+        assert reason == "filing_only"
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("请恢复已暂停的警报登记", "resume"),
+    ("暂停的告警写入请恢复原单", "resume"),
+    ("请暂停原单，不要恢复预警登记", "uncertain"),
+    ("请恢复已暂停的警报登记，暂缓执行", "uncertain"),
+    ("先暂停告警写入，准备恢复原单", "uncertain"),
+])
+def test_prior_pause_does_not_cancel_current_recovery(text, expected):
+    assert bounded_interpretation(text, dict(goal="resume", quote=text, condition="none")) == expected

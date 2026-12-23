@@ -149,3 +149,27 @@ async def test_structured_model_response(monkeypatch, role, submit, expected):
                    submit=submit, resume=False, condition="approval", quote=text)))
     assert await interpret_instruction(text) == expected
     client.assert_awaited_once()
+
+
+@pytest.mark.parametrize("scope,expected", [
+    ("核验后提交警报申请，暂缓创建。", "request"),
+    ("核验后提交警报申请，勿写入。", "request"),
+    ("不要提交警报申请，勿写入。", "uncertain"),
+    ("模拟提交警报申请，勿写入。", "uncertain"),
+])
+def test_negation_limits_the_targeted_action(scope, expected):
+    data = dict(mode="operate", executor="none", submit=True, resume=False,
+                condition="breach", quote="提交警报申请")
+    assert bounded_interpretation(scope, _delegation(data)) == expected
+
+
+@pytest.mark.parametrize("scope,expected", [
+    ("先送审，批准后执行预警写入", "write"),
+    ("此前先送审，批准后执行预警写入", "uncertain"),
+    ("先送审，批准后执行预警写入，暂缓", "uncertain"),
+    ("先送审，批准后执行预警写入，另行通知", "uncertain"),
+])
+def test_terse_workflow_command_is_not_always_a_directive(scope, expected):
+    data = dict(mode="operate", executor="agent", submit=True, resume=False,
+                condition="approval", quote="执行预警写入")
+    assert bounded_interpretation(scope, _delegation(data)) == expected

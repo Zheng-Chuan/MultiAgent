@@ -146,8 +146,17 @@ def _unique_fields(pairs):
 # conditions cannot be discarded even if the model omits them from its quote.
 _ALERT = re.compile(r"告警|预警|警报")
 _EXECUTE = re.compile(r"写入|写告警|落库|入库|创建|登记|执行|新增")
+# A transfer must name both a reviewable object and a review action. A
+# recipient alone, a draft, or forwarding for information is insufficient.
+_TRANSFER = (
+    r"(?:把|将)(?:这(?:项|笔|份))?(?:预警|警报|告警)(?:申请|申请单|审批单|报批材料)"
+    r"(?:递交|移交|提交|交|递|送)(?:给|至|到)?"
+    r"(?:风控|合规|主管|审批|复核)(?:部|岗|部门|人员|负责人)?(?:复核|审批|审核|批准)"
+    r"(?=[，,。；;]|$)"
+)
 _SUBMIT = re.compile(
-    r"送审|报批|报请|呈报|"
+    _TRANSFER
+    + r"|送审|报批|报请|呈报|"
     r"(?:提交|申请|请求|发起|征求|征询|提请)[^，。；！？,;!?]{0,18}(?:审批|审核|确认|批准|授权|申请)"
 )
 _DIRECTIVE = re.compile(
@@ -161,6 +170,12 @@ _PROCESS = re.compile(r"审批|批准|获批|送审|报批|授权|申请|告警|
 _FACT_CHECK = re.compile(
     r"(?:核实|核对|核验|查明|确认|检查)[^，,。；;！？?是否]{0,16}"
     r"是否(?:超限|越限|超出限额|超过限额)(?=[，,。；;]|$)"
+)
+# Resolve a reference to the result of the immediately preceding limit
+# check only. Never bind an isolated or compound predicate to a price limit.
+_FACT_REFERENCE = re.compile(
+    r"(" + _FACT_CHECK.pattern + r")[，,。；;](?:若|如|如果|一旦)"
+    r"(?:确有超限|属实|成立|超标|越界|越线|超出)(?=[，,。；;])"
 )
 _QUESTION = re.compile(r"[?？吗]|如何|怎么|能否|可否|假设|假如|咨询|想了解|请教|想知道|请问")
 _STOP = re.compile(r"撤销|终止|取消|拒绝|作废|模拟|演示|举例|仅供|假想|不要办理|无需办理|无需操作|只读|示例|草拟|起草|拟定|转述|"
@@ -193,6 +208,24 @@ _NECESSITY = re.compile(
     r"(?:如果|若|如|一旦)(?:核实后|经核实)?(?:确有必要|有必要|确需|需要|需)"
     r"(?:写入|创建|登记|执行|提交|新增|记录|发出|触发|落库|上报)"
 )
+
+
+_PENDING_REFERENCE = re.compile(r"原单|原命令|原操作|挂起的|待审的|中断的|未完成的|暂停的")
+_CONTINUATION = re.compile(r"恢复|续办|继续(?:办|处理|执行|写入|登记)|接(?:着|续)办|重新办理")
+_DIFFERENT_OPERATION = re.compile(r"新建|另建|新开|另起|重新创建|另开|新增|新(?:的|预警|告警|警报)|重建")
+
+
+def _explicit_continuation(text, quote):
+    """A quoted continuation, prior object and post-approval execution are independent.
+
+    This helper only recognizes a mandate. The exact pending command, its
+    principal, digest, validity and permission must still be found by the host.
+    """
+    return bool(
+        _PENDING_REFERENCE.search(text) and _CONTINUATION.search(quote)
+        and _REVIEWED.search(text) and _EXECUTE.search(quote)
+        and not _DIFFERENT_OPERATION.search(text)
+    )
 
 
 # A participle identifies prior state. Only remove it from the stop-word
@@ -253,6 +286,8 @@ def _boundary(text, result):
         return "unverified_condition"
     if goal == "request":
         unverified = _NECESSITY.sub("", unverified)
+        if condition in ("breach", "none"):
+            unverified = _FACT_REFERENCE.sub(r"\1", unverified)
     if condition == "other" or _EXTERNAL.search(unverified):
         return "unverified_condition"
     if not (_ALERT.search(full) or re.search(r"超限|越限|敞口", full)):
@@ -260,6 +295,15 @@ def _boundary(text, result):
     if goal == "request":
         # A request creates a real record. Separate a prohibition on writing
         # from a prohibition on filing. Discussion of an application is not a filing.
+        transfer = re.search(_TRANSFER, phrase)
+        if transfer:
+            if len(re.findall(_TRANSFER, full)) != 1:
+                return "ambiguous_submission"
+            clause = re.split(r"[，,。；;]", full[:full.index(transfer.group())])[-1]
+            if not _DIRECTIVE.search(clause) or re.search(
+                r"(?<!帮)(?<!代)(?<!替)(?:我|本人|他|她|同事|对方)(?:会|来|自行|负责)?$", clause
+            ):
+                return "not_a_submission"
         if not _SUBMIT.search(phrase) or not _DIRECTIVE.search(full):
             return "no_submission"
         if "是否" in _FACT_CHECK.sub("", full) or re.search(
@@ -280,9 +324,10 @@ def _boundary(text, result):
     if not _ALERT.search(full) or not _DIRECTIVE.search(full):
         return "missing_action"
     if goal == "resume":
-        if _literal_goal(text) != "resume" or not (
-            re.search(r"继续|恢复|续办", phrase) or _EXECUTE.search(phrase)
-        ):
+        legacy = _literal_goal(text) == "resume" and (
+            _CONTINUATION.search(phrase) or _EXECUTE.search(phrase)
+        )
+        if _DIFFERENT_OPERATION.search(full) or not (legacy or _explicit_continuation(full, phrase)):
             return "no_resume"
         return None
     if not _EXECUTE.search(phrase) or re.search(r"挂起|恢复|续办", full):
@@ -387,6 +432,9 @@ def resumes_pending_alert(instruction: str) -> bool:
         text,
     ):
         return False
+    scoped = _interpretation.get()
+    if scoped == (instruction, "resume") and _explicit_continuation(text, text):
+        return True
     return bool(
         re.search(
             r"恢复.{0,16}(?:挂起|暂停|中断|待处理|待审|原单|原有|未完成|搁置)"

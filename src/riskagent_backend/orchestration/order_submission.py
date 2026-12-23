@@ -14,7 +14,7 @@ from typing import Callable, Protocol
 from .alert_context import EventContext
 from .alert_host import Review, Session, waiting_orders
 from riskagent_backend.services.alert_goal import (
-    instruction_scope, interpret_instruction, requested_goal,
+    APPROVAL_PROCESS, instruction_scope, interpret_instruction, requested_goal,
 )
 from .backend_workflow import run_user_task
 from .order_selection import narrow
@@ -147,7 +147,12 @@ class OrderSubmission:
             )):
                 return {"status": "blocked", "final_output": {"decision": "denied"}, "receipts": []}
             goal = await interpret_instruction(instruction)
-            if goal == "uncertain":
+            if goal == "explain" and continuation_id is None:
+                # Public procedure only. No authorization lookup, order or mutation.
+                return {"status": "completed", "final_output": {
+                    "decision": "explained", "goal": goal, "summary": APPROVAL_PROCESS,
+                }, "receipts": []}
+            if goal not in ("request", "write", "resume"):
                 return {"status": "blocked", "final_output": {
                     "decision": "needs_clarification", "missing_fields": ["goal"]}, "receipts": []}
             with instruction_scope(instruction, goal):

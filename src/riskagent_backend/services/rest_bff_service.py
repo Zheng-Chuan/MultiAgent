@@ -85,6 +85,10 @@ def _build_result_payload(final_output: dict[str, Any] | None) -> dict[str, Any]
     if not isinstance(final_output, dict) or not final_output:
         return None
     decision = final_output.get("decision")
+    if decision == "explained" and final_output.get("goal") == "explain" and not final_output.get("evidence"):
+        from riskagent_backend.services.alert_goal import APPROVAL_PROCESS
+        if final_output.get("summary") == APPROVAL_PROCESS:
+            return {"decision": decision, "summary": APPROVAL_PROCESS}
     hints = {
         "needs_clarification": "等待核实业务依据，尚未执行。",
         "approval_requested": "已发起审批申请，尚未写入。",

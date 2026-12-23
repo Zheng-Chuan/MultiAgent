@@ -35,6 +35,10 @@ Separate mandatory controls from the underlying operation:
   permission, requests a report about an interruption or asks to explain recovery.
 - For a new operation, request_approval is the next handoff when the user asks to
   obtain authorization, including conditional execution. Preserve the condition in slots.
+  Treat the object of a conditional clause separately from the requested deliverable.
+  Supplying supporting reasons as part of a filing does not turn the filing into advice.
+  Permission to submit never implies permission to carry out the proposed operation.
+  For read-only questions about how to obtain permission, choose explain.
 - create_alert is an explicit alert creation instruction. conditional_action is another action
   dependent on a business condition with no explicit approval handoff.
 These labels never grant approval. Mark potentially state-changing operations HIGH.

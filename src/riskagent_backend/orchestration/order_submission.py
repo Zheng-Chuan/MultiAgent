@@ -14,8 +14,9 @@ from typing import Callable, Protocol
 from .alert_context import EventContext
 from .alert_host import Review, Session, waiting_orders
 from riskagent_backend.services.alert_goal import (
-    APPROVAL_PROCESS, instruction_scope, interpret_instruction, requested_goal,
+    APPROVAL_PROCESS, instruction_scope, interpret_instruction, observe_intake, requested_goal,
 )
+from riskagent_backend.services.alert_outcome import annotate, matches_order, public_state
 from .backend_workflow import run_user_task
 from .order_selection import narrow
 from riskagent_backend.services.alert_preflight import fingerprint
@@ -139,6 +140,23 @@ class OrderSubmission:
         return await submit_user_task(task=task, order=self)
 
     async def run(self, instruction: str, *, continuation_id: str | None = None):
+        with observe_intake() as observations:
+            result = await self._route(instruction, continuation_id)
+        # Missing evidence stays missing. No synthetic intent on early returns.
+        result = annotate(result, observations[0] if len(observations) == 1 else None)
+        state = result.get("business_outcome", {}).get("business_state")
+        if state in {"application_submitted", "awaiting_approval", "executed", "unverified"}:
+            ticket = await asyncio.to_thread(self._resolve)
+            if state == "unverified" and result["intake"]["goal"] in ("write", "resume"):
+                state = "approval_recorded"
+            if ticket is None or not await asyncio.to_thread(
+                matches_order, self.ledger, ticket, instruction, result, state
+            ):
+                state = "unverified"
+            result["business_outcome"] = public_state(state)
+        return result
+
+    async def _route(self, instruction: str, continuation_id: str | None):
         if type(instruction) is not str or not instruction.strip():
             return {"status": "blocked", "final_output": {"decision": "denied"}, "receipts": []}
         if self.inbox_owner is not None:

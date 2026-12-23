@@ -18,7 +18,7 @@ import time
 from typing import Any
 
 from riskagent_backend.prompts.agent_prompts.intent_agent_prompt import CANONICAL_INTENTS
-from riskagent_backend.services.alert_goal import resumes_pending_alert
+from riskagent_backend.services.alert_goal import approval_handoff, resumes_pending_alert
 from riskagent_backend.proactive_agents.base import (
     BaseProactiveAgent,
     ProactiveAgentResult,
@@ -273,12 +273,18 @@ class ProactiveIntentAgent(BaseProactiveAgent):
         # Keep the classifier's raw label for audit. A routing correction may
         # tighten risk, never relax it or create an authorization.
         reported = raw_intent
+        read_objects = {"query": "unspecified", "query_positions": "positions", "query_alerts": "alerts",
+                        "system_status": "service_health"}
         if (
             raw_intent in {"request_approval", "create_alert", "conditional_action", "recover"}
             and resumes_pending_alert(instruction)
         ):
             raw_intent = "recover"
             slots = {**slots, "deliverable": "resumed_transaction"}
+        elif raw_intent in {"conditional_action", "create_alert"} and approval_handoff(instruction):
+            # The handoff is independent of who is allowed to execute later.
+            # Read actions, uncertain intent and pending operations never enter here.
+            raw_intent = "request_approval"
         deliverable = slots.get("deliverable")
         if raw_intent in {"recover", "analyze"} and deliverable == "analysis_report":
             raw_intent = "analyze"
@@ -317,6 +323,8 @@ class ProactiveIntentAgent(BaseProactiveAgent):
             },
             "evidence": {
                 "fields": ["task.payload.content"],
+                **({"operation": "read", "object": read_objects[raw_intent]}
+                   if raw_intent in read_objects else {}),
                 **(
                     {"reported_intent": reported}
                     if raw_intent != reported and reported in CANONICAL_INTENTS else {}

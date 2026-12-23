@@ -514,6 +514,9 @@ class RuntimeTaskStore:
             record["status"] = _normalize_task_status(result.get("status"))
             record["current_agent_id"] = None
             record["result"] = result.get("final_output") if isinstance(result.get("final_output"), dict) else None
+            # This channel comes from the service, never from the model's final_output.
+            outcome = result.get("business_outcome")
+            record["business_state"] = outcome.get("business_state") if isinstance(outcome, dict) else None
             record["error"] = _extract_error_message(result)
             # A preflight stop has no graph to rebuild. Its empty projection
             # must not keep displaying "running" after a terminal response.

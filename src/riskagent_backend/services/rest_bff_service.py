@@ -145,6 +145,27 @@ def _build_result_payload(final_output: dict[str, Any] | None) -> dict[str, Any]
     return payload
 
 
+def _public_outcome(snapshot: dict) -> dict | None:
+    from .alert_outcome import public_state
+
+    payload = _build_result_payload(snapshot.get("result"))
+    state = public_state(snapshot.get("business_state"))
+    if not state:
+        return payload
+    if state["business_state"] == "approval_recorded":
+        return dict(state, summary="已核对批准记录，写入结果尚未核实，请查询原单，勿重复提交。")
+    if state["business_state"] == "unverified":
+        # A forged summary or an unbound application must not announce success.
+        return dict(state, summary="未能核对办理凭证，请先核查原记录。")
+    if state["business_state"] == "condition_unverified" and payload:
+        payload["summary"] = "请先通过业务系统核实办理前提。条件未核实，未提交申请或执行写入。"
+    if state["business_state"] == "clarification_required" and (payload or {}).get("missing_fields") == ["goal"]:
+        payload["summary"] = "请确认需要说明流程、仅提交审批申请，还是获批后继续执行。当前未提交或写入。"
+    if state["business_state"] == "application_submitted" and payload and payload.get("application_id"):
+        payload["summary"] = "核验显示敞口超过适用限额。审批申请已提交，尚未写入告警。"
+    return {**(payload or {}), **state}
+
+
 def _mask_secret_text(value: str) -> str:
     return _SECRET_PATTERN.sub("sk-***", value)
 
@@ -652,9 +673,7 @@ class RestBffService:
                 if isinstance(step, dict)
             ],
             "graph": dict(runtime_snapshot.get("graph")) if isinstance(runtime_snapshot.get("graph"), dict) else None,
-            "result": _build_result_payload(
-                runtime_snapshot.get("result") if isinstance(runtime_snapshot.get("result"), dict) else None
-            ),
+            "result": _public_outcome(runtime_snapshot),
             "error": (
                 {
                     "code": "TASK_FAILED",

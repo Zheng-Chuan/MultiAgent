@@ -149,7 +149,8 @@ class EventSessions:
             session,
             expires=min(session.expires, event.expires),
             fields=fields,
-            revision=fingerprint([session.revision, asdict(event)]),
+            # Logins can change. Scope changes invalidate the prior operation.
+            revision=fingerprint([session.revision, asdict(event), sorted(session.desks)]),
             field_source="event:" + self.issuer,
         )
 

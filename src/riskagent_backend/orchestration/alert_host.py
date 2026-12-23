@@ -19,6 +19,7 @@ import time
 from typing import Callable
 
 from riskagent_backend.orchestration.alert_continuation import requested_goal
+from .order_selection import compatible
 from riskagent_backend.services.alert_dialogue import AlertDialogue, FIELDS
 from riskagent_backend.services.alert_preflight import (
     HistoricalBook,
@@ -59,17 +60,7 @@ def matches_scope(auth, proposal):
     # different single candidate. Relative dates require host resolution.
     desk = proposal["alert"]["desk"]
     day = proposal["evidence"]["as_of"]
-    named = {
-        s["desk"]
-        for s in auth.book.snapshots
-        if re.search(
-            rf"(?<![A-Za-z0-9]){re.escape(s['desk'])}(?![A-Za-z0-9])",
-            instruction,
-            re.I,
-        )
-    }
-    dates = set(re.findall(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", instruction))
-    return not (named - {desk} or dates - {day})
+    return compatible(instruction, desk, day, {s["desk"] for s in auth.book.snapshots})
 
 
 def waiting_orders(path, tickets):

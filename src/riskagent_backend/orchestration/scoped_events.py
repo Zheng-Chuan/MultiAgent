@@ -119,7 +119,7 @@ class ScopedEventDirectory:
     def scope(self, ticket, initial):
         """Tie a pause to the upstream identity and grant version, before events exist."""
         return fingerprint(
-            [self.issuer, asdict(ticket), initial.revision, initial.instruction]
+            [self.issuer, asdict(ticket), initial.revision, sorted(initial.desks), initial.instruction]
         )
 
     def bind(self, task: dict) -> AlertHost | None:
@@ -144,6 +144,7 @@ class ScopedEventDirectory:
                 or active.instruction != instruction
                 or active.subject != ticket.subject
                 or active.revision != initial.revision
+                or active.desks != initial.desks
             ):
                 return None
             return active

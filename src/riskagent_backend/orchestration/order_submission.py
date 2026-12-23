@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Protocol
 
@@ -17,6 +17,8 @@ from riskagent_backend.services.alert_goal import (
     instruction_scope, interpret_instruction, requested_goal,
 )
 from .backend_workflow import run_user_task
+from .order_selection import narrow
+from riskagent_backend.services.alert_preflight import fingerprint
 from .scoped_events import ScopedEventDirectory, WorkOrder
 
 
@@ -28,6 +30,8 @@ class OrderSource(Protocol):
     def events(self, subject: str, owner: str, day: str): ...
     def fence(self): ...
     def inbox(self, subject: str, owner: str): ...
+    def observe_inbox(self, subject: str, owner: str): ...
+    def access(self, subject: str, owner: str): ...
     def bind_inbox(self, subject, owner, request_id, *, selected, observed): ...
 
 
@@ -68,26 +72,42 @@ class OrderSubmission:
         goal = requested_goal(instruction)
         if goal not in {"write", "request", "resume"}:
             return None
-        observed = self.source.inbox(self.subject, owner)
+        observe = getattr(self.source, "observe_inbox", None)
+        snapshot = observe(self.subject, owner) if callable(observe) else None
+        observed = snapshot.tickets if snapshot is not None else self.source.inbox(self.subject, owner)
         if not observed or any(t.subject != self.subject or t.owner != owner for t in observed):
             return None
         candidates = observed
         if goal == "resume":
             # An expired or changed operation cannot silently become a new write.
             candidates = waiting_orders(self.ledger, observed)
+        if snapshot is not None:
+            candidates = narrow(instruction, candidates, snapshot)
         if len(candidates) != 1:
             return None
         candidate = candidates[0]
-        session = self.authenticate(owner, candidate.task_id, candidate.step_id)
+        session = self._authenticate(owner, candidate.task_id, candidate.step_id)
         if (not isinstance(session, Session) or session.subject != self.subject
                 or session.instruction != instruction):
             return None
         selected = self.source.bind_inbox(self.subject, owner, self.request_id,
-                                          selected=candidate, observed=observed)
+                                          selected=candidate, observed=snapshot if snapshot is not None else observed)
         if selected != candidate:
             return None
         return self._resolve()
 
+    def _authenticate(self, owner, task_id, step_id):
+        current = self.authenticate(owner, task_id, step_id)
+        if not isinstance(current, Session) or current.subject != self.subject:
+            return None
+        access = getattr(self.source, "access", None)
+        if callable(access):
+            version, suspended = access(self.subject, owner)
+            if suspended is not False or type(version) is not int or version < 0:
+                return None
+            if version:
+                return replace(current, revision=fingerprint([current.revision, version]))
+        return current
 
     def _directory(self, ticket: WorkOrder):
         def order(owner, job):
@@ -108,7 +128,7 @@ class OrderSubmission:
                 yield
 
         return ScopedEventDirectory(
-            self.source.issuer, order, self.authenticate, events,
+            self.source.issuer, order, self._authenticate, events,
             self.ledger, self.review, guard,
         )
 

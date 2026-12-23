@@ -9,6 +9,7 @@ import pytest
 from riskagent_backend import llm
 from riskagent_backend.services.alert_goal import (
     APPROVAL_PROCESS,
+    _delegation,
     bounded_interpretation,
     interpret_instruction,
 )
@@ -93,7 +94,10 @@ async def test_no_fallback_to_execution_or_raw_logging(monkeypatch, reply, caplo
 async def test_read_only_before_any_order_lookup(tmp_path, monkeypatch, goal, decision):
     adapter, _, _, _ = inbox(tmp_path)
     text = "告警写入前的审批流程是什么？"
-    model(monkeypatch, json.dumps(proposal(goal, "告警写入")))
+    mode = {"explain": "explain", "uncertain": "uncertain", "write": "operate"}[goal]
+    executor = "agent" if goal == "write" else "none"
+    model(monkeypatch, json.dumps(dict(mode=mode, executor=executor, submit=False,
+                                       resume=False, quote="告警写入", condition="none")))
     def forbidden(*args):
         pytest.fail("consultation or invalid proposal reached a private order")
     adapter.source.inbox = adapter.source.resolve = forbidden
@@ -104,3 +108,44 @@ async def test_read_only_before_any_order_lookup(tmp_path, monkeypatch, goal, de
         assert public["summary"] == APPROVAL_PROCESS
     else:
         assert public["missing_fields"] == ["goal"]
+
+
+@pytest.mark.parametrize("mode,executor,submit,resume,goal", [
+    ("operate", "agent", True, False, "write"),
+    ("operate", "agent", False, True, "resume"),
+    ("operate", "none", True, False, "request"),
+    ("operate", "other", True, False, "request"),
+    ("operate", "other", False, False, "uncertain"),
+    ("operate", "none", True, True, "uncertain"),
+    ("operate", "unclear", True, False, "uncertain"),
+    ("explain", "agent", False, False, "uncertain"),
+    ("explain", "none", False, False, "explain"),
+    ("uncertain", "agent", True, False, "uncertain"),
+])
+def test_delegation_is_independent_of_the_review_step(mode, executor, submit, resume, goal):
+    proposal = _delegation(dict(mode=mode, executor=executor, submit=submit, resume=resume,
+                                quote="原话", condition="approval"))
+    assert proposal["goal"] == goal
+
+
+@pytest.mark.parametrize("actor,expected", [("操作员", "request"), ("你", "write")])
+def test_execution_owner_is_grounded_even_for_a_wrong_model_proposal(actor, expected):
+    text = f"请送审。这项预警获批后由{actor}写入。"
+    for proposed in ("write", "request"):
+        assert bounded_interpretation(text, proposal(proposed, text, "approval")) == (
+            expected if proposed == expected else "uncertain"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role,submit,expected", [
+    ("agent", True, "write"), ("other", True, "request"),
+    ("agent", "false", "uncertain"), ("other", False, "uncertain"),
+])
+async def test_structured_model_response(monkeypatch, role, submit, expected):
+    text = "请把超限警报送审。"
+    text += "获批后由你写入。" if role == "agent" else "获批后由我写入。"
+    client = model(monkeypatch, json.dumps(dict(mode="operate", executor=role,
+                   submit=submit, resume=False, condition="approval", quote=text)))
+    assert await interpret_instruction(text) == expected
+    client.assert_awaited_once()

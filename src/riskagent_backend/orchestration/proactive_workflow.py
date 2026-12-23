@@ -635,7 +635,10 @@ async def run_proactive_workflow(*, task: dict[str, Any], alert_host=None) -> di
         else:
             # Never cache an authenticated dependency in process-global state.
             workflow = ProactiveBackEndWorkflow(alert_host=alert_host)
-        result = await workflow.run(task)
+        from riskagent_backend.services.alert_goal import workflow_instruction
+
+        with workflow_instruction(task):
+            result = await workflow.run(task)
 
         out = build_workflow_output(
             task=task,

@@ -2,7 +2,8 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from functools import cached_property
 import json
 import logging
 import re
@@ -15,13 +16,89 @@ logger = logging.getLogger(__name__)
 _interpretation = ContextVar("alert_interpretation", default=None)
 
 
+_UNBOUND = object()
+
+
+@dataclass(frozen=True, repr=False)
+class Instruction:
+    """One request's literal facts and optional intake decision. Never an authority."""
+
+    source: str
+    _scoped_goal: object = field(default=_UNBOUND)
+
+    @cached_property
+    def text(self) -> str:
+        return "".join(self.source.split())
+
+    @cached_property
+    def literal(self) -> str:
+        return _parse_literal(self.text)
+
+    @property
+    def goal(self):
+        return self.literal if self._scoped_goal is _UNBOUND else self._scoped_goal
+
+    @cached_property
+    def handoff(self) -> bool:
+        if not _SUBMIT.search(self.text) or not _DIRECTIVE.search(self.text):
+            return False
+        goal = self._scoped_goal
+        if goal is _UNBOUND:
+            goal = "write" if _REVIEWED.search(self.text) and not _OTHER_ACTOR.search(self.text) else "request"
+        if goal not in ("request", "write"):
+            return False
+        # Check the entire instruction here. A model's quote can omit a restriction.
+        return _check_mandate(self, dict(goal=goal, quote=self.source, condition="none")) is None
+
+    @cached_property
+    def resumes_pending(self) -> bool:
+        text = self.text
+        if not text or self.goal != "resume":
+            return False
+        if re.search(
+            r"新建|另建|新开|另起|新的|新告警|重建|重新创建|演示|假如|举例|分析|解释|说明如何",
+            text,
+        ):
+            return False
+        if self._scoped_goal == "resume" and _explicit_continuation(text, text):
+            return True
+        return bool(
+            re.search(
+                r"恢复.{0,16}(?:挂起|暂停|中断|待处理|待审|原单|原有|未完成|搁置)"
+                r".{0,16}(?:告警|预警|警报)|"
+                r"恢复.{0,16}(?:告警|预警|警报).{0,12}(?:挂起|暂停|中断|待处理|待审|原单|未完成|搁置)",
+                text,
+            )
+            or (_PRIOR_PAUSE.search(text) and _ALERT.search(text)
+                and re.search(r"恢复|续办", text))
+        )
+
+
+def instruction_for(content: str) -> Instruction:
+    """Only reuse a scoped interpretation for the exact original content."""
+    bound = _interpretation.get()
+    return bound if bound is not None and bound.source == content else Instruction(content)
+
+
 @contextmanager
 def instruction_scope(text, goal):
-    token = _interpretation.set((text, goal))
+    token = _interpretation.set(Instruction(text, goal))
     try:
         yield
     finally:
         _interpretation.reset(token)
+
+
+@contextmanager
+def workflow_instruction(task):
+    """Share a literal interpretation in ordinary workflows. Preserve any intake binding."""
+    payload = task.get("payload") if isinstance(task.get("payload"), dict) else task
+    text = payload.get("content")
+    if _interpretation.get() is not None or not isinstance(text, str):
+        yield
+    else:
+        with instruction_scope(text, _UNBOUND):
+            yield
 
 
 @dataclass(frozen=True)
@@ -240,7 +317,8 @@ def resolve_mandate(text, fields):
     and the quoted text. A denied or ambiguous filing cannot fall back to a write.
     """
     proposal = _delegation(fields)
-    reason = _boundary(text, proposal)
+    instruction = instruction_for(text)
+    reason = _check_mandate(instruction, proposal)
     if not reason:
         return proposal["goal"], "accepted"
     if not (
@@ -248,7 +326,7 @@ def resolve_mandate(text, fields):
         and not fields["resume"] and proposal["condition"] in ("necessity", "breach", "none")
     ):
         return "uncertain", reason
-    full = "".join(text.split())
+    full = instruction.text
     # The potential operation must occur only in the condition. In particular
     # do not silently drop an instruction after approval, or a different actor.
     remainder, predicates = _NECESSITY.subn("", full)
@@ -256,24 +334,28 @@ def resolve_mandate(text, fields):
             or re.search(r"续办|恢复|挂起|原单", full)):
         return "uncertain", reason
     filing = dict(proposal, goal="request")
-    if _boundary(text, filing) is None:
+    if _check_mandate(instruction, filing) is None:
         return "request", "filing_only"
     return "uncertain", reason
 
 
 def _boundary(text, result):
+    return _check_mandate(instruction_for(text), result)
+
+
+def _check_mandate(instruction: Instruction, result):
     """Return an auditable, non-sensitive reason. Never log instructions or quotes."""
     if not isinstance(result, dict) or set(result) != {"goal", "quote", "condition"}:
         return "invalid_schema"
     goal, quote, condition = result["goal"], result["quote"], result["condition"]
     if goal not in ("request", "write", "resume", "explain"):
         return "uncertain"
-    if not isinstance(quote, str) or not quote.strip() or quote not in text:
+    if not isinstance(quote, str) or not quote.strip() or quote not in instruction.source:
         return "ungrounded"
     if condition not in ("none", "breach", "necessity", "approval", "other"):
         return "invalid_condition"
-    full = "".join(text.split())
-    phrase = "".join(quote.split())
+    full = instruction.text
+    phrase = full if quote == instruction.source else "".join(quote.split())
     if goal == "explain":
         if not (_PROCESS.search(full) and re.search(r"流程|制度|步骤|程序|手续|规则|如何|怎么|[？?吗]", full)):
             return "outside_process"
@@ -293,29 +375,38 @@ def _boundary(text, result):
     if not (_ALERT.search(full) or re.search(r"超限|越限|敞口", full)):
         return "outside_scope"
     if goal == "request":
-        # A request creates a real record. Separate a prohibition on writing
-        # from a prohibition on filing. Discussion of an application is not a filing.
-        transfer = re.search(_TRANSFER, phrase)
-        if transfer:
-            if len(re.findall(_TRANSFER, full)) != 1:
-                return "ambiguous_submission"
-            clause = re.split(r"[，,。；;]", full[:full.index(transfer.group())])[-1]
-            if not _DIRECTIVE.search(clause) or re.search(
-                r"(?<!帮)(?<!代)(?<!替)(?:我|本人|他|她|同事|对方)(?:会|来|自行|负责)?$", clause
-            ):
-                return "not_a_submission"
-        if not _SUBMIT.search(phrase) or not _DIRECTIVE.search(full):
-            return "no_submission"
-        if "是否" in _FACT_CHECK.sub("", full) or re.search(
-            r"仅准备|先准备|代拟|暂不提交|不必提交|勿提交", full
+        return _check_filing(full, phrase)
+    return _check_execution(instruction, phrase, goal)
+
+
+def _check_filing(full: str, phrase: str):
+    # A request creates a real record. Separate a prohibition on writing
+    # from a prohibition on filing. Discussion of an application is not a filing.
+    transfer = re.search(_TRANSFER, phrase)
+    if transfer:
+        if len(re.findall(_TRANSFER, full)) != 1:
+            return "ambiguous_submission"
+        clause = re.split(r"[，,。；;]", full[:full.index(transfer.group())])[-1]
+        if not _DIRECTIVE.search(clause) or re.search(
+            r"(?<!帮)(?<!代)(?<!替)(?:我|本人|他|她|同事|对方)(?:会|来|自行|负责)?$", clause
         ):
             return "not_a_submission"
-        for clause in re.split(r"[，,；;。]", full):
-            if _SUBMIT.search(clause) and _NEGATE.search(clause):
-                return "filing_prohibited"
-        if any(not _OTHER_ACTOR.search(m.group()) for m in _REVIEWED.finditer(full)):
-            return "scope_mismatch"
-        return None
+    if not _SUBMIT.search(phrase) or not _DIRECTIVE.search(full):
+        return "no_submission"
+    if "是否" in _FACT_CHECK.sub("", full) or re.search(
+        r"仅准备|先准备|代拟|暂不提交|不必提交|勿提交", full
+    ):
+        return "not_a_submission"
+    for clause in re.split(r"[，,；;。]", full):
+        if _SUBMIT.search(clause) and _NEGATE.search(clause):
+            return "filing_prohibited"
+    if any(not _OTHER_ACTOR.search(m.group()) for m in _REVIEWED.finditer(full)):
+        return "scope_mismatch"
+    return None
+
+
+def _check_execution(instruction: Instruction, phrase: str, goal: str):
+    full = instruction.text
     constraints = _PRIOR_PAUSE.sub("", full) if goal == "resume" else full
     if _NEGATE.search(constraints) or _OTHER_ACTOR.search(full) or re.search(
         r"是否|仅|只|另行|自行|等待|再决定|再通知|保留|停下|待定|由我|由他|由其他|交给|无须", full
@@ -324,7 +415,7 @@ def _boundary(text, result):
     if not _ALERT.search(full) or not _DIRECTIVE.search(full):
         return "missing_action"
     if goal == "resume":
-        legacy = _literal_goal(text) == "resume" and (
+        legacy = instruction.literal == "resume" and (
             _CONTINUATION.search(phrase) or _EXECUTE.search(phrase)
         )
         if _DIFFERENT_OPERATION.search(full) or not (legacy or _explicit_continuation(full, phrase)):
@@ -337,7 +428,7 @@ def _boundary(text, result):
         # Mentioning the operation to be approved is not an order to perform it.
         if not reviewed:
             return "no_delegated_execution"
-    if not (_literal_goal(text) == "write" or reviewed
+    if not (instruction.literal == "write" or reviewed
             or re.search(r"(?:请|麻烦|帮忙|务必|立即|完成|负责)[^。；]{0,18}(?:写入|落库|入库|创建|登记|新增)", full)):
         return "missing_mandate"
     return None
@@ -350,19 +441,19 @@ def bounded_interpretation(text, result):
 
 
 def requested_goal(content: str) -> str:
-    interpretation = _interpretation.get()
-    if interpretation is not None and interpretation[0] == content:
-        return interpretation[1]
-    return _literal_goal(content)
+    return instruction_for(content).goal
 
 
 def _literal_goal(content: str) -> str:
+    return instruction_for(content).literal
+
+
+def _parse_literal(text: str) -> str:
     """Bound the user's final action independently of supplied fields and grants.
 
     This conservative Chinese command grammar never constitutes approval.
     Unsupported or ambiguous requests require a new explicit instruction.
     """
-    text = "".join(content.split())
     asks = re.search(
         r"(申请|请求|提交|准备|发起).{0,10}(审批|确认|批准|授权)|审批申请", text
     )
@@ -400,48 +491,8 @@ def _literal_goal(content: str) -> str:
 
 
 def approval_handoff(instruction: str) -> bool:
-    """The next operation may be filing even if a write follows later.
-
-    Never authorize or select a ticket here. Both ordinary and signed-in
-    requests require an explicit mandate, independent of model-proposed slots.
-    """
-    text = "".join(instruction.split())
-    if not _SUBMIT.search(text) or not _DIRECTIVE.search(text):
-        return False
-    scoped = _interpretation.get()
-    if scoped is not None and scoped[0] == instruction:
-        goal = scoped[1]
-    else:
-        goal = "write" if _REVIEWED.search(text) and not _OTHER_ACTOR.search(text) else "request"
-    if goal not in ("request", "write"):
-        return False
-    return _boundary(instruction, dict(goal=goal, quote=instruction, condition="none")) is None
+    return instruction_for(instruction).handoff
 
 
 def resumes_pending_alert(instruction: str) -> bool:
-    """Use the same operation boundary as the host, with explicit prior state.
-
-    This only disambiguates labels of governed actions. Authorization and the
-    original command must still be found independently by the host.
-    """
-    text = "".join(instruction.split())
-    if not text or requested_goal(instruction) != "resume":
-        return False
-    if re.search(
-        r"新建|另建|新开|另起|新的|新告警|重建|重新创建|演示|假如|举例|分析|解释|说明如何",
-        text,
-    ):
-        return False
-    scoped = _interpretation.get()
-    if scoped == (instruction, "resume") and _explicit_continuation(text, text):
-        return True
-    return bool(
-        re.search(
-            r"恢复.{0,16}(?:挂起|暂停|中断|待处理|待审|原单|原有|未完成|搁置)"
-            r".{0,16}(?:告警|预警|警报)|"
-            r"恢复.{0,16}(?:告警|预警|警报).{0,12}(?:挂起|暂停|中断|待处理|待审|原单|未完成|搁置)",
-            text,
-        )
-        or (_PRIOR_PAUSE.search(text) and _ALERT.search(text)
-            and re.search(r"恢复|续办", text))
-    )
+    return instruction_for(instruction).resumes_pending

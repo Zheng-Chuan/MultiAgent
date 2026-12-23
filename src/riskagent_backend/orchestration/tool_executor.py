@@ -792,383 +792,226 @@ def _should_retry(
     return failure_classification in {"runtime", "timeout", "dependency"}
 
 
-def execute_agent_command(
-    cmd: dict[str, Any], *, verified_approval: alert_preflight.VerifiedApproval | None = None
+def _refusal(
+    cmd: dict[str, Any],
+    meta: ToolMeta | None,
+    retry_budget: int,
+    error: str,
+    evidence: dict[str, Any],
+    *,
+    status: str = "failed",
+    outputs: dict[str, Any] | None = None,
+    classification: str | None = None,
 ) -> dict[str, Any]:
-    started = time.monotonic()
-    ok_cmd, errors = validate_agent_command(cmd)
-    params = cmd.get("params") if isinstance(cmd.get("params"), dict) else {}
-    retry_budget = _resolve_retry_budget(cmd, params)
-    if not ok_cmd:
-        inc_counter("rm_agent_command_invalid_total")
-        return _build_receipt(
-            cmd=cmd,
-            meta=None,
-            ok=False,
-            latency_ms=0.0,
-            evidence={"command_errors": errors},
-            artifacts=[],
-            error="invalid_command",
-            outputs=None,
-            status="failed",
-            retry_budget=retry_budget,
-        )
-
-    action = cmd.get("action")
-    target = cmd.get("target_agent")
-    timeout_ms = int(cmd.get("timeout_ms") or 0)
-
-    meta = get_tool_meta(str(action))
-    if meta is None:
-        inc_counter("rm_agent_command_denied_total", labels={"target_agent": str(target), "action": str(action)})
-        return _build_receipt(
-            cmd=cmd,
-            meta=None,
-            ok=False,
-            latency_ms=0.0,
-            evidence={"action": action, "timeout_ms": timeout_ms, "reason": "unknown_action", "policy_version": RBAC_POLICY_VERSION},
-            artifacts=[],
-            error="unknown_action",
-            outputs=None,
-            status="failed",
-            retry_budget=retry_budget,
-        )
-
-    if not _is_allowed_by_role(meta=meta, target_agent=str(target)):
-        inc_counter("rm_agent_command_denied_total", labels={"target_agent": str(target), "action": str(action)})
-        inc_counter("rm_rbac_denied_total", labels={"target_agent": str(target), "action": str(action), "capability": meta.capability})
-        return _build_receipt(
-            cmd=cmd,
-            meta=meta,
-            ok=False,
-            latency_ms=0.0,
-            evidence={
-                "action": action,
-                "timeout_ms": timeout_ms,
-                "reason": "rbac_denied",
-                "capability": meta.capability,
-                "policy_version": RBAC_POLICY_VERSION,
-            },
-            artifacts=[],
-            error="rbac_denied",
-            outputs=None,
-            status="failed",
-            retry_budget=retry_budget,
-        )
-
-    if not _is_allowed_by_meta(meta=meta, target_agent=str(target)):
-        inc_counter("rm_agent_command_denied_total", labels={"target_agent": str(target), "action": str(action)})
-        inc_counter("rm_rbac_denied_total", labels={"target_agent": str(target), "action": str(action), "capability": meta.capability})
-        return _build_receipt(
-            cmd=cmd,
-            meta=meta,
-            ok=False,
-            latency_ms=0.0,
-            evidence={
-                "action": action,
-                "timeout_ms": timeout_ms,
-                "reason": "role_not_allowed",
-                "capability": meta.capability,
-                "owner": meta.owner,
-                "allowed_targets": list(meta.allowed_targets) if isinstance(meta.allowed_targets, tuple) else None,
-                "policy_version": RBAC_POLICY_VERSION,
-            },
-            artifacts=[],
-            error="rbac_denied",
-            outputs=None,
-            status="failed",
-            retry_budget=retry_budget,
-        )
-
-    if meta.capability == "side_effect":
-        pol = _get_side_effect_policy(meta)
-        ev = params.get("_event") if isinstance(params.get("_event"), dict) else {}
-        severity = ev.get("severity") if isinstance(ev, dict) else None
-        if pol.min_severity is not None and isinstance(severity, str) and not _severity_at_least(severity, pol.min_severity):
-            inc_counter("rm_agent_command_denied_total", labels={"target_agent": str(target), "action": str(action)})
-            return _build_receipt(
-                cmd=cmd,
-                meta=meta,
-                ok=False,
-                latency_ms=0.0,
-                evidence={
-                    "action": action,
-                    "timeout_ms": timeout_ms,
-                    "reason": "min_severity_not_met",
-                    "capability": meta.capability,
-                    "min_severity": pol.min_severity,
-                    "severity": severity,
-                    "policy_version": RBAC_POLICY_VERSION,
-                },
-                artifacts=[],
-                error="policy_denied",
-                outputs=None,
-                status="failed",
-                retry_budget=retry_budget,
-            )
-        if pol.require_reason and _is_approved(params):
-            approval = params.get("approval") if isinstance(params.get("approval"), dict) else {}
-            note = approval.get("note") if isinstance(approval, dict) else None
-            if not isinstance(note, str) or not note.strip():
-                inc_counter("rm_agent_command_denied_total", labels={"target_agent": str(target), "action": str(action)})
-                inc_counter("rm_approval_required_total", labels={"target_agent": str(target), "action": str(action)})
-                return _build_receipt(
-                    cmd=cmd,
-                    meta=meta,
-                    ok=False,
-                    latency_ms=0.0,
-                    evidence={
-                        "action": action,
-                        "timeout_ms": timeout_ms,
-                        "reason": "approval_reason_required",
-                        "capability": meta.capability,
-                        "policy_version": RBAC_POLICY_VERSION,
-                    },
-                    artifacts=[],
-                    error="approval_reason_required",
-                    outputs=None,
-                    status="failed",
-                    retry_budget=retry_budget,
-                )
-
-        explicit_approval_state = _approval_state_from_params(params)
-        if explicit_approval_state == "rejected":
-            inc_counter("rm_agent_command_denied_total", labels={"target_agent": str(target), "action": str(action)})
-            return _build_receipt(
-                cmd=cmd,
-                meta=meta,
-                ok=False,
-                latency_ms=0.0,
-                evidence={
-                    "action": action,
-                    "timeout_ms": timeout_ms,
-                    "reason": "approval_rejected",
-                    "capability": meta.capability,
-                    "policy_version": RBAC_POLICY_VERSION,
-                },
-                artifacts=[],
-                error="approval_rejected",
-                outputs=None,
-                status="blocked",
-                retry_budget=retry_budget,
-            )
-        if explicit_approval_state == "expired":
-            inc_counter("rm_agent_command_denied_total", labels={"target_agent": str(target), "action": str(action)})
-            return _build_receipt(
-                cmd=cmd,
-                meta=meta,
-                ok=False,
-                latency_ms=0.0,
-                evidence={
-                    "action": action,
-                    "timeout_ms": timeout_ms,
-                    "reason": "approval_expired",
-                    "capability": meta.capability,
-                    "policy_version": RBAC_POLICY_VERSION,
-                },
-                artifacts=[],
-                error="approval_expired",
-                outputs=None,
-                status="blocked",
-                retry_budget=retry_budget,
-            )
-
-    if action == "write_alert":
-        missing = alert_preflight.invalid_fields(params.get("alert"))
-        if missing:
-            return _build_receipt(
-                cmd=cmd, meta=meta, ok=False, latency_ms=0.0, evidence={"missing_fields": missing},
-                artifacts=[], error="needs_clarification", outputs=alert_preflight.clarify(*missing),
-                status="blocked", failure_classification="validation", retry_budget=retry_budget,
-            )
-        if (params["alert"]["alert_id"].startswith("ev1-") or "alert_evidence" in params
-                or params["alert"]["metric_name"] == "abs_delta"):
-            if (not isinstance(params.get("alert_evidence"), dict) or not params["alert_evidence"]
-                    or not params.get("idempotency_key") or cmd.get("idempotency_key") != params["idempotency_key"]):
-                return _build_receipt(
-                    cmd=cmd, meta=meta, ok=False, latency_ms=0.0, evidence={"reason": "missing_binding"},
-                    artifacts=[], error="approval_rejected", outputs=None, status="blocked", retry_budget=retry_budget,
-                )
-        if "alert_evidence" in params and _is_approved(params):
-            approval = params.get("approval") or {}
-            if (approval.get("payload_digest") != alert_preflight.binding(params)
-                    or approval.get("impact_scope") != ["desk:" + params["alert"]["desk"]]
-                    or not isinstance(verified_approval, alert_preflight.VerifiedApproval)
-                    or not verified_approval.allows(cmd, params, time.time())):
-                return _build_receipt(
-                    cmd=cmd, meta=meta, ok=False, latency_ms=0.0, evidence={"reason": "scope_or_payload_changed"},
-                    artifacts=[], error="approval_rejected", outputs=None, status="blocked", retry_budget=retry_budget,
-                )
-
-    if meta.capability == "side_effect" and _get_side_effect_policy(meta).require_approval and not _is_approved(params):
-        inc_counter("rm_agent_command_denied_total", labels={"target_agent": str(target), "action": str(action)})
-        inc_counter("rm_approval_required_total", labels={"target_agent": str(target), "action": str(action)})
-        return _build_receipt(
-            cmd=cmd,
-            meta=meta,
-            ok=False,
-            latency_ms=0.0,
-            evidence={
-                "action": action,
-                "timeout_ms": timeout_ms,
-                "reason": "approval_required",
-                "capability": meta.capability,
-                "policy_version": RBAC_POLICY_VERSION,
-            },
-            artifacts=[],
-            error="approval_required",
-            outputs=None,
-            status="blocked",
-            retry_budget=retry_budget,
-        )
-
-    allowlist = (
-        _ENGINEER_ALLOWLIST
-        if target == "system_engineer"
-        else _ANALYST_ALLOWLIST
-        if target == "risk_analyst"
-        else _MANAGER_ALLOWLIST
-        if target == "manager"
-        else _ORCHESTRATOR_ALLOWLIST
-        if target == "orchestrator"
-        else {}
+    """An unexecuted command has no attempts, no tool artifacts and zero latency."""
+    return _build_receipt(
+        cmd=cmd, meta=meta, ok=False, latency_ms=0.0, evidence=evidence, artifacts=[],
+        error=error, outputs=outputs, status=status, retry_budget=retry_budget,
+        failure_classification=classification,
     )
-    handler = allowlist.get(action)
-    if handler is None:
-        inc_counter("rm_agent_command_denied_total", labels={"target_agent": str(target), "action": str(action)})
-        return _build_receipt(
-            cmd=cmd,
-            meta=meta,
-            ok=False,
-            latency_ms=0.0,
-            evidence={
-                "action": action,
-                "timeout_ms": timeout_ms,
-                "reason": "handler_missing",
-                "capability": meta.capability,
-                "policy_version": RBAC_POLICY_VERSION,
-            },
-            artifacts=[],
-            error="handler_missing",
-            outputs=None,
-            status="failed",
-            retry_budget=retry_budget,
+
+
+@dataclass(frozen=True)
+class _Invocation:
+    """Validated envelope for one dispatch. Carries no approval or role grant."""
+
+    cmd: dict[str, Any]
+    params: dict[str, Any]
+    meta: ToolMeta
+    retry_budget: int
+    timeout_ms: int
+    action: str
+    target: str
+
+    @property
+    def labels(self) -> dict[str, str]:
+        return {"target_agent": str(self.target), "action": str(self.action)}
+
+    def deny(self, error: str, *, reason: str | None = None, status: str = "failed", **details):
+        """Policy refusals have distinct metrics and evidence from input failures."""
+        inc_counter("rm_agent_command_denied_total", labels=self.labels)
+        if error == "rbac_denied":
+            inc_counter("rm_rbac_denied_total", labels={**self.labels, "capability": self.meta.capability})
+        if error in ("approval_reason_required", "approval_required"):
+            inc_counter("rm_approval_required_total", labels=self.labels)
+        return _refusal(
+            self.cmd, self.meta, self.retry_budget, error,
+            {"action": self.action, "timeout_ms": self.timeout_ms,
+             "reason": reason or error, "capability": self.meta.capability,
+             **details, "policy_version": RBAC_POLICY_VERSION},
+            status=status,
         )
 
-    raw_idem_key = cmd.get("idempotency_key") or params.get("idempotency_key")
-    idempotency_key = raw_idem_key.strip() if isinstance(raw_idem_key, str) and raw_idem_key.strip() else None
-    idem_cache_key: tuple[str, str] | None = None
-    if meta.capability == "side_effect" and idempotency_key is not None:
-        idem_cache_key = (str(action), idempotency_key)
-        cached_receipt = _IDEMPOTENCY_CACHE.get(idem_cache_key)
-        if cached_receipt is not None:
-            if cached_receipt.pop("_alert_payload", None) != params.get("alert" if action == "write_alert" else "alerts"):
-                return _build_receipt(
-                    cmd=cmd, meta=meta, ok=False, latency_ms=0.0,
-                    evidence={"action": action, "reason": "idempotency_payload_conflict"},
-                    artifacts=[], error="idempotency_payload_conflict", outputs=None,
-                    status="blocked", retry_budget=retry_budget,
-                )
-            replay_evidence = tag_untrusted_payload(
-                dict(cached_receipt.get("evidence") or {}),
-                source_type="tool_output",
-            )
-            replay_evidence["idempotent_replay"] = True
-            replay_evidence["idempotency_key"] = idempotency_key
-            cached_receipt["run_id"] = cmd.get("run_id")
-            cached_receipt["command_id"] = cmd.get("command_id")
-            cached_receipt["latency_ms"] = 0.0
-            cached_receipt["evidence"] = replay_evidence
-            inc_counter(
-                "rm_agent_command_idempotent_replay_total",
-                labels={"target_agent": str(target), "action": str(action)},
-            )
-            try:
-                record_tool_span(
-                    tool_name=str(action),
-                    command_id=str(cmd.get("command_id") or ""),
-                    run_id=str(cmd.get("run_id") or ""),
-                    target_agent=str(target),
-                    capability=meta.capability,
-                    side_effect=True,
-                    approval_state=str(cached_receipt.get("approval_state") or "resumed"),
-                    status=str(cached_receipt.get("status") or "completed"),
-                    ok=bool(cached_receipt.get("ok", True)),
-                    error=cached_receipt.get("error"),
-                    idempotent_replay=True,
-                    latency_ms=0.0,
-                )
-            except Exception:
-                pass
-            return cached_receipt
+    def block(self, error, evidence, **kwargs):
+        return _refusal(
+            self.cmd, self.meta, self.retry_budget, error, evidence, status="blocked", **kwargs,
+        )
 
-    watchdog_ok, watchdog_evidence = get_tool_call_watchdog().check_and_record(
-        run_id=str(cmd.get("run_id") or ""),
-        target_agent=str(target),
-        action=str(action),
-        params=params,
+
+def _check_role(call: _Invocation):
+    if not _is_allowed_by_role(meta=call.meta, target_agent=str(call.target)):
+        return call.deny("rbac_denied")
+    if not _is_allowed_by_meta(meta=call.meta, target_agent=str(call.target)):
+        allowed = call.meta.allowed_targets
+        return call.deny(
+            "rbac_denied", reason="role_not_allowed", owner=call.meta.owner,
+            allowed_targets=list(allowed) if isinstance(allowed, tuple) else None,
+        )
+    return None
+
+
+def _check_side_effect_policy(call: _Invocation):
+    policy = _get_side_effect_policy(call.meta)
+    event = call.params.get("_event")
+    severity = event.get("severity") if isinstance(event, dict) else None
+    if (policy.min_severity is not None and isinstance(severity, str)
+            and not _severity_at_least(severity, policy.min_severity)):
+        return call.deny(
+            "policy_denied", reason="min_severity_not_met", min_severity=policy.min_severity, severity=severity,
+        )
+    if policy.require_reason and _is_approved(call.params):
+        approval = call.params.get("approval")
+        note = approval.get("note") if isinstance(approval, dict) else None
+        if not isinstance(note, str) or not note.strip():
+            return call.deny("approval_reason_required")
+    state = _approval_state_from_params(call.params)
+    if state in ("rejected", "expired"):
+        return call.deny(f"approval_{state}", status="blocked")
+    return None
+
+
+def _check_alert_binding(call: _Invocation, verified_approval: alert_preflight.VerifiedApproval | None):
+    """Validate evidence before requesting approval. Never take a grant from params."""
+    params = call.params
+    missing = alert_preflight.invalid_fields(params.get("alert"))
+    if missing:
+        return call.block(
+            "needs_clarification", {"missing_fields": missing},
+            outputs=alert_preflight.clarify(*missing), classification="validation",
+        )
+    alert = params["alert"]
+    if alert["alert_id"].startswith("ev1-") or "alert_evidence" in params or alert["metric_name"] == "abs_delta":
+        if (not isinstance(params.get("alert_evidence"), dict) or not params["alert_evidence"]
+                or not params.get("idempotency_key") or call.cmd.get("idempotency_key") != params["idempotency_key"]):
+            return call.block("approval_rejected", {"reason": "missing_binding"})
+    if "alert_evidence" in params and _is_approved(params):
+        approval = params.get("approval") or {}
+        if (approval.get("payload_digest") != alert_preflight.binding(params)
+                or approval.get("impact_scope") != ["desk:" + alert["desk"]]
+                or not isinstance(verified_approval, alert_preflight.VerifiedApproval)
+                or not verified_approval.allows(call.cmd, params, time.time())):
+            return call.block("approval_rejected", {"reason": "scope_or_payload_changed"})
+    return None
+
+
+def _authorize(call: _Invocation, verified_approval: alert_preflight.VerifiedApproval | None):
+    """First refusal wins. Authorization always precedes handler lookup and replay."""
+    refusal = _check_role(call)
+    if refusal is not None:
+        return refusal
+    side_effect = call.meta.capability == "side_effect"
+    if side_effect:
+        refusal = _check_side_effect_policy(call)
+        if refusal is not None:
+            return refusal
+    if call.action == "write_alert":
+        refusal = _check_alert_binding(call, verified_approval)
+        if refusal is not None:
+            return refusal
+    if side_effect and _get_side_effect_policy(call.meta).require_approval and not _is_approved(call.params):
+        return call.deny("approval_required", status="blocked")
+    return None
+
+
+def _cached_side_effect(call: _Invocation, key: tuple[str, str]):
+    cached_receipt = _IDEMPOTENCY_CACHE.get(key)
+    if cached_receipt is None:
+        return None
+    cmd, meta, target = call.cmd, call.meta, call.target
+    action, idempotency_key = key
+    payload = call.params.get("alert" if action == "write_alert" else "alerts")
+    if cached_receipt.pop("_alert_payload", None) != payload:
+        return call.block(
+            "idempotency_payload_conflict", {"action": action, "reason": "idempotency_payload_conflict"},
+        )
+    replay_evidence = tag_untrusted_payload(
+        dict(cached_receipt.get("evidence") or {}),
+        source_type="tool_output",
+    )
+    replay_evidence["idempotent_replay"] = True
+    replay_evidence["idempotency_key"] = idempotency_key
+    cached_receipt["run_id"] = cmd.get("run_id")
+    cached_receipt["command_id"] = cmd.get("command_id")
+    cached_receipt["latency_ms"] = 0.0
+    cached_receipt["evidence"] = replay_evidence
+    inc_counter(
+        "rm_agent_command_idempotent_replay_total",
+        labels={"target_agent": str(target), "action": str(action)},
+    )
+    try:
+        record_tool_span(
+            tool_name=str(action),
+            command_id=str(cmd.get("command_id") or ""),
+            run_id=str(cmd.get("run_id") or ""),
+            target_agent=str(target),
+            capability=meta.capability,
+            side_effect=True,
+            approval_state=str(cached_receipt.get("approval_state") or "resumed"),
+            status=str(cached_receipt.get("status") or "completed"),
+            ok=bool(cached_receipt.get("ok", True)),
+            error=cached_receipt.get("error"),
+            idempotent_replay=True,
+            latency_ms=0.0,
+        )
+    except Exception:
+        pass
+    return cached_receipt
+
+
+def _reserve_call(call: _Invocation):
+    """A replay must not consume the watchdog or run budget."""
+    watchdog_ok, detail = get_tool_call_watchdog().check_and_record(
+        run_id=str(call.cmd.get("run_id") or ""),
+        target_agent=str(call.target), action=str(call.action), params=call.params,
     )
     if not watchdog_ok:
-        inc_counter("rm_agent_command_denied_total", labels={"target_agent": str(target), "action": str(action)})
-        return _build_receipt(
-            cmd=cmd,
-            meta=meta,
-            ok=False,
-            latency_ms=0.0,
-            evidence={
-                "action": action,
-                "timeout_ms": timeout_ms,
-                "capability": meta.capability,
-                "policy_version": RBAC_POLICY_VERSION,
-                **watchdog_evidence,
-            },
-            artifacts=[],
-            error="watchdog_repeated_tool_call",
-            outputs=None,
-            status="blocked",
-            retry_budget=retry_budget,
-            failure_classification="permission",
+        inc_counter("rm_agent_command_denied_total", labels=call.labels)
+        receipt = call.block(
+            "watchdog_repeated_tool_call",
+            {"action": call.action, "timeout_ms": call.timeout_ms,
+             "capability": call.meta.capability, "policy_version": RBAC_POLICY_VERSION, **detail},
+            classification="permission",
         )
+        return receipt, None
 
-    allowed_budget, budget_evidence = _reserve_budget(cmd=cmd, meta=meta)
-    if not allowed_budget:
-        inc_counter("rm_agent_command_denied_total", labels={"target_agent": str(target), "action": str(action)})
-        budget_reason = budget_evidence.get("reason") if isinstance(budget_evidence, dict) else "tool_budget_exceeded"
-        evidence = {
-            "action": action,
-            "timeout_ms": timeout_ms,
-            "reason": budget_reason,
-            "capability": meta.capability,
-            "policy_version": RBAC_POLICY_VERSION,
-        }
-        if isinstance(budget_evidence, dict):
-            evidence.update(budget_evidence)
-        return _build_receipt(
-            cmd=cmd,
-            meta=meta,
-            ok=False,
-            latency_ms=0.0,
-            evidence=evidence,
-            artifacts=[],
-            error=str(budget_reason),
-            outputs=None,
-            status="failed",
-            retry_budget=retry_budget,
-        )
+    allowed, evidence = _reserve_budget(cmd=call.cmd, meta=call.meta)
+    if allowed:
+        return None, evidence
+    inc_counter("rm_agent_command_denied_total", labels=call.labels)
+    reason = evidence.get("reason") if isinstance(evidence, dict) else "tool_budget_exceeded"
+    refusal = {
+        "action": call.action, "timeout_ms": call.timeout_ms, "reason": reason,
+        "capability": call.meta.capability, "policy_version": RBAC_POLICY_VERSION,
+    }
+    if isinstance(evidence, dict):
+        refusal.update(evidence)
+    return _refusal(call.cmd, call.meta, call.retry_budget, str(reason), refusal), None
 
-    is_side_effect = meta.capability == "side_effect"
-    effective_retry_budget = 0 if is_side_effect else retry_budget
+
+def _attempt_handler(call: _Invocation, handler: Callable[[dict[str, Any]], ToolResult]):
+    is_side_effect = call.meta.capability == "side_effect"
+    effective_retry_budget = 0 if is_side_effect else call.retry_budget
     attempts = 0
     retry_records: list[dict[str, Any]] = []
     result: ToolResult | None = None
-    working_params = dict(params)
-    working_params["_action"] = str(action)
+    working_params = dict(call.params)
+    working_params["_action"] = str(call.action)
     while attempts <= effective_retry_budget:
         attempts += 1
         result = _execute_handler_with_timeout(
             handler=handler,
             params=working_params,
-            timeout_ms=timeout_ms,
+            timeout_ms=call.timeout_ms,
         )
         failure_classification = _classify_failure(
             error=result.error,
@@ -1191,6 +1034,16 @@ def execute_agent_command(
             break
 
     assert result is not None
+    return result, retry_records, effective_retry_budget
+
+
+def _execute_reserved(
+    call: _Invocation, handler: Callable[[dict[str, Any]], ToolResult], started: float,
+    budget_evidence: dict[str, Any] | None, idempotency_key: str | None,
+):
+    cmd, meta, action = call.cmd, call.meta, call.action
+    is_side_effect = meta.capability == "side_effect"
+    result, retry_records, effective_retry_budget = _attempt_handler(call, handler)
     evidence = dict(result.evidence)
     if action == "write_alert" and result.ok and isinstance(result.output, dict):
         if (result.output.get("result") or {}).get("idempotent_replay"):
@@ -1201,13 +1054,11 @@ def execute_agent_command(
     if idempotency_key is not None:
         evidence["idempotency_key"] = idempotency_key
     evidence["retry_records"] = retry_records
+    labels = {**call.labels, "ok": str(bool(result.ok)).lower()}
     if is_side_effect:
-        inc_counter(
-            "rm_side_effect_executed_total",
-            labels={"target_agent": str(target), "action": str(action), "ok": str(bool(result.ok)).lower()},
-        )
-    observe_ms("rm_agent_command", (time.monotonic() - started) * 1000.0, labels={"target_agent": str(target), "action": str(action)})
-    inc_counter("rm_agent_command_total", labels={"target_agent": str(target), "action": str(action), "ok": str(bool(result.ok)).lower()})
+        inc_counter("rm_side_effect_executed_total", labels=labels)
+    observe_ms("rm_agent_command", (time.monotonic() - started) * 1000.0, labels=call.labels)
+    inc_counter("rm_agent_command_total", labels=labels)
     receipt = _build_receipt(
         cmd=cmd,
         meta=meta,
@@ -1218,17 +1069,63 @@ def execute_agent_command(
         error=result.error,
         outputs=dict(result.output) if isinstance(result.output, dict) else None,
         status="completed" if result.ok else "failed",
-        retry_count=max(0, attempts - 1),
+        retry_count=max(0, len(retry_records) - 1),
         retry_budget=effective_retry_budget,
         failure_classification=_classify_failure(
             error=result.error,
             status="completed" if result.ok else "failed",
         ),
     )
-    if is_side_effect and result.ok and idem_cache_key is not None:
-        payload = params.get("alert" if action == "write_alert" else "alerts")
+    if is_side_effect and result.ok and idempotency_key is not None:
+        idem_cache_key = (str(action), idempotency_key)
+        payload = call.params.get("alert" if action == "write_alert" else "alerts")
         _IDEMPOTENCY_CACHE.set(idem_cache_key, {**receipt, "_alert_payload": payload})
     return receipt
+
+
+def execute_agent_command(
+    cmd: dict[str, Any], *, verified_approval: alert_preflight.VerifiedApproval | None = None
+) -> dict[str, Any]:
+    started = time.monotonic()
+    ok_cmd, errors = validate_agent_command(cmd)
+    params = cmd.get("params") if isinstance(cmd.get("params"), dict) else {}
+    retry_budget = _resolve_retry_budget(cmd, params)
+    if not ok_cmd:
+        inc_counter("rm_agent_command_invalid_total")
+        return _refusal(cmd, None, retry_budget, "invalid_command", {"command_errors": errors})
+
+    action = cmd.get("action")
+    target = cmd.get("target_agent")
+    timeout_ms = int(cmd.get("timeout_ms") or 0)
+    meta = get_tool_meta(str(action))
+    if meta is None:
+        inc_counter("rm_agent_command_denied_total", labels={"target_agent": str(target), "action": str(action)})
+        return _refusal(
+            cmd, None, retry_budget, "unknown_action",
+            {"action": action, "timeout_ms": timeout_ms, "reason": "unknown_action", "policy_version": RBAC_POLICY_VERSION},
+        )
+    call = _Invocation(cmd, params, meta, retry_budget, timeout_ms, action, target)
+    refusal = _authorize(call, verified_approval)
+    if refusal is not None:
+        return refusal
+    allowlist = {
+        "system_engineer": _ENGINEER_ALLOWLIST, "risk_analyst": _ANALYST_ALLOWLIST,
+        "manager": _MANAGER_ALLOWLIST, "orchestrator": _ORCHESTRATOR_ALLOWLIST,
+    }.get(target, {})
+    handler = allowlist.get(action)
+    if handler is None:
+        return call.deny("handler_missing")
+
+    raw_key = cmd.get("idempotency_key") or params.get("idempotency_key")
+    key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
+    if meta.capability == "side_effect" and key is not None:
+        replay = _cached_side_effect(call, (str(action), key))
+        if replay is not None:
+            return replay
+    refusal, budget_evidence = _reserve_call(call)
+    if refusal is not None:
+        return refusal
+    return _execute_reserved(call, handler, started, budget_evidence, key)
 
 
 def new_agent_command(

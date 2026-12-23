@@ -14,6 +14,7 @@ from pathlib import Path
 import json
 import re
 import sqlite3
+from uuid import uuid4
 import time
 from typing import Callable
 
@@ -71,6 +72,32 @@ def matches_scope(auth, proposal):
     return not (named - {desk} or dates - {day})
 
 
+def waiting_orders(path, tickets):
+    """Only original pending commands can identify a resumption across sessions.
+
+    Do not discard a stale alternative to manufacture a unique match. Full
+    expiry, evidence, revision and identity checks run again on the chosen hold.
+    """
+    if not path.is_absolute() or path.is_symlink() or not path.is_file():
+        return ()
+    pending = []
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='requests'").fetchone():
+            return ()
+        db.execute("BEGIN")
+        for t in tickets:
+            row = db.execute(
+                "SELECT snapshot FROM requests JOIN frozen USING(task) "
+                "WHERE task=? AND state='waiting'", (t.task_id,)
+            ).fetchone()
+            if row:
+                frozen = json.loads(row[0])
+                if (frozen.get("principal") == fingerprint([t.owner, t.subject, t.step_id])
+                        and frozen.get("step_id") == t.step_id):
+                    pending.append(t)
+    return tuple(pending)
+
+
 class AlertHost:
     def __init__(
         self,
@@ -99,6 +126,55 @@ class AlertHost:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS frozen (task TEXT PRIMARY KEY, snapshot TEXT NOT NULL)"
             )
+
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS applications(
+                  task TEXT PRIMARY KEY, application_id TEXT NOT NULL UNIQUE,
+                  principal TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL)
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS review_votes(
+                  task TEXT PRIMARY KEY, command_id TEXT NOT NULL, digest TEXT NOT NULL,
+                  approved INTEGER NOT NULL, received_at INTEGER NOT NULL)
+            """)
+
+    def _submit_application(self, task_id, owner, step, auth, proposal, cancelled):
+        """A durable request is not an approval, a resumable command or an alert."""
+        principal = fingerprint([owner, auth.subject, step])
+        body = json.dumps(dict(
+            instruction=auth.instruction, revision=auth.revision, evidence=proposal["evidence"],
+            alert=proposal["alert"], reason=proposal["summary"],
+        ), sort_keys=True, allow_nan=False)
+        with self.dispatch_guard():
+            current = self.load(owner, task_id, step)
+            if ((cancelled is not None and cancelled.is_set()) or current != auth
+                    or time.time() >= auth.expires):
+                return blocked("revoked")
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT 1 FROM requests WHERE task=? AND state!='revoked'",
+                              (task_id,)).fetchone():
+                    return blocked("context_conflict")
+                inserted = db.execute(
+                    "INSERT OR IGNORE INTO applications VALUES (?,?,?,?,?)",
+                    (task_id, uuid4().hex, principal, body, int(time.time())),
+                ).rowcount
+            # A new reader must see the exact application after commit.
+            with closing(sqlite3.connect(self.path)) as db:
+                row = db.execute(
+                    "SELECT application_id,principal,body FROM applications WHERE task=?",
+                    (task_id,),
+                ).fetchone()
+            if not row or row[1:] != (principal, body):
+                return blocked("context_conflict")
+        proposal.pop("digest")
+        proposal.update(
+            decision="approval_requested", executable=False,
+            approval_request=proposal["summary"] + "。请确认是否允许写入此告警。",
+            application=dict(id=row[0], state="submitted", verified=True,
+                             duplicate=not bool(inserted), binding=fingerprint(body)),
+        )
+        return proposal
 
     def pending_step(self, task):
         """Read-only planning hint. Only execute can consume a waiting authorization."""
@@ -134,6 +210,8 @@ class AlertHost:
         # ledger entry without the original command is never reconstructed.
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM applications WHERE task=?", (task_id,)).fetchone():
+                return None
             if resume:
                 row = db.execute(
                     "SELECT frozen.snapshot,requests.expires FROM requests JOIN frozen USING(task) WHERE task=? AND binding=? AND state='waiting' AND expires>?",
@@ -260,14 +338,7 @@ class AlertHost:
         ):
             return blocked("needs_clarification", missing_fields=["as_of"])
         if goal == "request":
-            proposal.pop("digest")
-            proposal["decision"] = "approval_requested"
-            return dict(
-                proposal,
-                executable=False,
-                approval_request=proposal["summary"]
-                + "。请人工确认是否允许写入此告警。",
-            )
+            return self._submit_application(task_id, owner, step_id, auth, proposal, cancelled)
         key = fingerprint(
             [
                 owner,
@@ -317,6 +388,15 @@ class AlertHost:
         if answer is None:
             self._seal(task_id, "waiting")
             return proposal
+        # Keep the first received vote, not credentials. The dispatch guard and
+        # dialogue must still verify the vote, operator and current evidence.
+        if not isinstance(answer, Review) or type(answer.approved) is not bool:
+            self._seal(task_id, "rejected")
+            return blocked("rejected")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("INSERT INTO review_votes VALUES (?,?,?,?,?)",
+                       (task_id, command["command_id"], answer.digest,
+                        int(answer.approved), int(time.time())))
         with self.dispatch_guard():
             current = self.load(owner, task_id, step_id)
             if (

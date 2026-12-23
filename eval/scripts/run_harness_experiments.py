@@ -615,6 +615,7 @@ async def _evaluate_single_case(
     case: TestCase,
     mode: str,
     task_suffix: str = "",
+    order=None,
 ) -> dict[str, Any]:
     _reset_runtime_singletons()
     raw_task = dict(case.task)
@@ -634,6 +635,8 @@ async def _evaluate_single_case(
         merged = dict(eval_task)
         if mode == "single_agent":
             return await run_single_agent_baseline_runner(merged)
+        if order is not None:
+            return await run_workflow_runner(merged, order=order)
         await _bootstrap_eval_memory(merged)
         return await run_workflow_runner(merged)
 

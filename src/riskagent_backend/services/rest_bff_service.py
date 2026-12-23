@@ -17,10 +17,8 @@ from riskagent_backend.memory import get_memory_store
 from riskagent_backend.memory.memory_helpers import canonical_agent_id, compact_output_text
 from riskagent_backend.observability.run_trace import get_run_trace_store
 from riskagent_backend.orchestration.order_submission import OrderSubmission
-from riskagent_backend.orchestration.proactive_workflow import (
-    get_proactive_workflow,
-    run_proactive_workflow,
-)
+from riskagent_backend.orchestration.backend_workflow import submit_user_task
+from riskagent_backend.orchestration.proactive_workflow import get_proactive_workflow
 from riskagent_backend.services.runtime_task_store import (
     build_empty_task_graph_snapshot,
     build_task_graph_snapshot,
@@ -102,10 +100,16 @@ def _build_result_payload(final_output: dict[str, Any] | None) -> dict[str, Any]
         # Only expose a typed outcome and public field names. Never expose a
         # continuation handle, frozen command, reviewer identity or ledger path.
         public = {"decision": decision, "summary": hints[decision]}
+        application = final_output.get("application") or {}
+        if (decision == "approval_requested" and isinstance(application, dict)
+                and application.get("verified") is True and application.get("state") == "submitted"
+                and re.fullmatch("[a-f0-9]{32}", str(application.get("id", "")))):
+            public["application_id"] = application["id"]
+            public["application_state"] = "submitted"
         fields = final_output.get("missing_fields")
         if decision == "needs_clarification" and isinstance(fields, list):
             public["missing_fields"] = [v for v in fields if v in
-                ("desk", "as_of", "metric_name", "verified_event", "goal")]
+                ("desk", "as_of", "metric_name", "verified_event", "verified_order", "goal")]
         return public
     summary = final_output.get("summary")
     if not isinstance(summary, str) or not summary.strip():
@@ -341,10 +345,7 @@ class RestBffService:
             await runtime_store.set_current_agent(task_id=task_id, agent_id="intent")
             # The REST tracking ID is deliberately separate from the immutable
             # execution identity. Failure must never fall back to a fresh task.
-            if order is not None:
-                result = await order(task_payload)
-            else:
-                result = await run_proactive_workflow(task=task_payload)
+            result = await submit_user_task(task=task_payload, order=order)
             await runtime_store.finalize_task(task_id=task_id, result=result)
         except Exception as exc:
             logger.exception("REST BFF task execution failed: %s", exc)

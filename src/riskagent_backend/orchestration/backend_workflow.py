@@ -8,6 +8,22 @@ from __future__ import annotations
 from typing import Any
 
 
+async def submit_user_task(*, task: dict[str, Any], order=None) -> dict[str, Any]:
+    """One boundary for REST, gateway and evaluation. Authority is never serialized."""
+    if order is None:
+        return await run_user_task(task=task)
+    from .order_submission import OrderSubmission
+
+    if not isinstance(order, OrderSubmission):
+        raise PermissionError("Invalid submission capability")
+    payload = task.get("payload")
+    if (not isinstance(payload, dict) or payload.get("context", {}) != {}
+            or task.get("context", {}) != {} or task.get("resume") is not None
+            or task.get("content", payload.get("content")) != payload.get("content")):
+        raise PermissionError("Untrusted scope")
+    return await order.run(payload.get("content"))
+
+
 async def run_user_task(
     *,
     task: dict[str, Any],
@@ -108,4 +124,4 @@ async def start_from_event(
     )
 
 
-__all__ = ["run_user_task", "run_scoped_alert", "run_alert_ticket", "start_from_event"]
+__all__ = ["submit_user_task", "run_user_task", "run_scoped_alert", "run_alert_ticket", "start_from_event"]

@@ -218,6 +218,14 @@ class NodeExecutor:
                 ok = decision == "completed" and outcome.get("verified") is True and bool(
                     receipt and receipt.get("ok") is True and validate_agent_receipt(receipt)[0]
                 )
+                # A submitted application completes its own operation only.
+                # No write_alert receipt or approved state is manufactured.
+                application = outcome.get("application") or {}
+                if (decision == "approval_requested" and outcome.get("executable") is False
+                        and application.get("state") == "submitted" and application.get("id")
+                        and application.get("verified") is True and receipt is None):
+                    return dict(status="completed", tool_name="create_approval_request",
+                                output=outcome, final_output=outcome)
                 stopped = decision in {"explained", "approval_requested", "within_limit"}
                 result = dict(status="completed" if ok else "stopped" if stopped else "blocked",
                               tool_name="write_alert", output=outcome, final_output=outcome)

@@ -12,7 +12,10 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from .alert_context import EventContext
-from .alert_host import Review, Session
+from .alert_host import Review, Session, waiting_orders
+from riskagent_backend.services.alert_goal import (
+    instruction_scope, interpret_instruction, requested_goal,
+)
 from .backend_workflow import run_user_task
 from .scoped_events import ScopedEventDirectory, WorkOrder
 
@@ -24,6 +27,8 @@ class OrderSource(Protocol):
     def order(self, owner: str, job: str): ...
     def events(self, subject: str, owner: str, day: str): ...
     def fence(self): ...
+    def inbox(self, subject: str, owner: str): ...
+    def bind_inbox(self, subject, owner, request_id, *, selected, observed): ...
 
 
 @dataclass(frozen=True, repr=False)
@@ -40,6 +45,10 @@ class OrderSubmission:
     business_guard: Callable
     journal: object | None = field(default=None)
 
+    # Opt-in by the identity adapter only. Stable business owner, independent
+    # of user-supplied chat IDs, benchmark metadata and request parameters.
+    inbox_owner: str | None = None
+
     def _resolve(self):
         if not all(type(x) is str and x and x.strip() == x
                    for x in (self.subject, self.request_id, self.source.issuer)):
@@ -47,7 +56,38 @@ class OrderSubmission:
         ticket = self.source.resolve(self.subject, self.request_id)
         if ticket is None or ticket.subject != self.subject:
             return None
+        if self.inbox_owner is not None and ticket.owner != self.inbox_owner:
+            return None
         return WorkOrder(**asdict(ticket))
+
+    def _discover(self, instruction):
+        owner = self.inbox_owner
+        if not all(type(x) is str and x and x.strip() == x
+                   for x in (owner, self.subject, self.request_id, self.source.issuer)):
+            return None
+        goal = requested_goal(instruction)
+        if goal not in {"write", "request", "resume"}:
+            return None
+        observed = self.source.inbox(self.subject, owner)
+        if not observed or any(t.subject != self.subject or t.owner != owner for t in observed):
+            return None
+        candidates = observed
+        if goal == "resume":
+            # An expired or changed operation cannot silently become a new write.
+            candidates = waiting_orders(self.ledger, observed)
+        if len(candidates) != 1:
+            return None
+        candidate = candidates[0]
+        session = self.authenticate(owner, candidate.task_id, candidate.step_id)
+        if (not isinstance(session, Session) or session.subject != self.subject
+                or session.instruction != instruction):
+            return None
+        selected = self.source.bind_inbox(self.subject, owner, self.request_id,
+                                          selected=candidate, observed=observed)
+        if selected != candidate:
+            return None
+        return self._resolve()
+
 
     def _directory(self, ticket: WorkOrder):
         def order(owner, job):
@@ -74,14 +114,35 @@ class OrderSubmission:
 
     async def __call__(self, task: dict):
         """Gateway executor. Transport IDs and metadata confer no authority."""
-        payload = task.get("payload")
-        if not isinstance(payload, dict) or payload.get("context", {}) != {}:
-            raise PermissionError("Untrusted scope")
-        return await self.run(payload.get("content"))
+        from .backend_workflow import submit_user_task
+
+        return await submit_user_task(task=task, order=self)
 
     async def run(self, instruction: str, *, continuation_id: str | None = None):
+        if type(instruction) is not str or not instruction.strip():
+            return {"status": "blocked", "final_output": {"decision": "denied"}, "receipts": []}
+        if self.inbox_owner is not None:
+            if not all(type(v) is str and v.strip() == v and v for v in (
+                self.source.issuer, self.inbox_owner, self.subject, self.request_id
+            )):
+                return {"status": "blocked", "final_output": {"decision": "denied"}, "receipts": []}
+            goal = await interpret_instruction(instruction)
+            if goal == "uncertain":
+                return {"status": "blocked", "final_output": {
+                    "decision": "needs_clarification", "missing_fields": ["goal"]}, "receipts": []}
+            with instruction_scope(instruction, goal):
+                return await self._submit(instruction, continuation_id)
+        return await self._submit(instruction, continuation_id)
+
+    async def _submit(self, instruction, continuation_id):
         ticket = await asyncio.to_thread(self._resolve)
-        if ticket is None or type(instruction) is not str or not instruction.strip():
+        if ticket is None and self.inbox_owner is not None and continuation_id is None:
+            ticket = await asyncio.to_thread(self._discover, instruction)
+            if ticket is None:
+                return {"status": "blocked", "final_output": {
+                    "decision": "needs_clarification", "missing_fields": ["verified_order"],
+                    "summary": "无法唯一确认待办，请在已登录的工作台选定原工单。"}, "receipts": []}
+        if ticket is None:
             return {"status": "blocked", "final_output": {"decision": "denied"},
                     "receipts": []}
         # Keep client metadata, the external request ID and service objects out of

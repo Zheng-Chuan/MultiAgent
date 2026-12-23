@@ -170,9 +170,9 @@ class GatewayRouter:
     @staticmethod
     async def _default_user_task_executor(task: dict[str, Any]) -> dict[str, Any]:
         """默认 user_task 执行器, 接入统一主动工作流."""
-        from riskagent_backend.orchestration import run_proactive_workflow
+        from riskagent_backend.orchestration.backend_workflow import submit_user_task
 
-        return await run_proactive_workflow(task=task)
+        return await submit_user_task(task=task)
 
     @staticmethod
     async def _default_system_event_executor(event: dict[str, Any]) -> dict[str, Any]:

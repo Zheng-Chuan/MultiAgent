@@ -313,13 +313,18 @@ def _restore_identity(task, output, host):
 def _matches_alert_plan(context, output):
     if not _has_alert_step(output):
         return False
-    if context["host_alert"] != "resume":
-        return True
-    # Pending holds are advertised only for a fully bound root operation.
-    # A planner may propose a different dependency graph. Never erase it.
+    # A verified ticket only covers the service's own evidence. Reject a
+    # broader proposal intact, including extra reads in either representation.
     graph = output.get("task_graph") or output
     action = next(n for n in graph["nodes"] if n.get("tool_name") == "write_alert")
     key = action.get("step_id")
+    for steps in (graph["nodes"], output.get("plan_steps") or []):
+        operations = [n for n in steps if n.get("kind") != "finalize" or n.get("tool_name")]
+        if steps and (len(operations) != 1 or operations[0].get("step_id") != key
+                      or operations[0].get("kind") != "tool_call"
+                      or operations[0].get("tool_name") != "write_alert"
+                      or operations[0].get("params")):
+            return False
     return not any(
         n.get("parent_id") or n.get("depends_on")
         for n in graph["nodes"] + (output.get("plan_steps") or [])
@@ -333,7 +338,7 @@ def _check_alert_plan(context, output, review):
     # Use the existing one-shot replan. Never manufacture an execution step.
     issues = review.get("issues")
     review.update(ok=False, issues=[
-        "A verified breach requires exactly one governed write_alert step. Preserve explanation and approval order.",
+        "Use only the ticket service for its own evidence. Block if any independent operation is required.",
         *(issues if isinstance(issues, list) else []),
     ])
 

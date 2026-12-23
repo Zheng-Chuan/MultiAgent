@@ -515,6 +515,10 @@ class RuntimeTaskStore:
             record["current_agent_id"] = None
             record["result"] = result.get("final_output") if isinstance(result.get("final_output"), dict) else None
             record["error"] = _extract_error_message(result)
+            # A preflight stop has no graph to rebuild. Its empty projection
+            # must not keep displaying "running" after a terminal response.
+            if isinstance(record.get("graph"), dict):
+                record["graph"]["status"] = record["status"]
             self._replace_steps_from_trace(record=record, result=result)
             if isinstance(result.get("task_graph"), dict):
                 record["graph"] = build_task_graph_snapshot(

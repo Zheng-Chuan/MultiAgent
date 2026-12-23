@@ -16,6 +16,7 @@ from riskagent_backend.contracts.run_context import new_run_context
 from riskagent_backend.memory import get_memory_store
 from riskagent_backend.memory.memory_helpers import canonical_agent_id, compact_output_text
 from riskagent_backend.observability.run_trace import get_run_trace_store
+from riskagent_backend.orchestration.order_submission import OrderSubmission
 from riskagent_backend.orchestration.proactive_workflow import (
     get_proactive_workflow,
     run_proactive_workflow,
@@ -85,11 +86,32 @@ def _extract_error_payload(result: dict[str, Any] | None) -> dict[str, str] | No
 def _build_result_payload(final_output: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(final_output, dict) or not final_output:
         return None
+    decision = final_output.get("decision")
+    hints = {
+        "needs_clarification": "等待核实业务依据，尚未执行。",
+        "approval_requested": "已发起审批申请，尚未写入。",
+        "awaiting_approval": "等待审批，尚未写入。",
+        "denied": "业务授权校验未通过。",
+        "context_conflict": "业务上下文冲突，需要重新核验。",
+        "revoked": "业务授权已撤销。",
+        "stale_or_replayed": "操作已失效或已处理。",
+        "rejected": "审批未通过。",
+        "expired": "业务授权已过期。",
+    }
+    if isinstance(decision, str) and decision in hints:
+        # Only expose a typed outcome and public field names. Never expose a
+        # continuation handle, frozen command, reviewer identity or ledger path.
+        public = {"decision": decision, "summary": hints[decision]}
+        fields = final_output.get("missing_fields")
+        if decision == "needs_clarification" and isinstance(fields, list):
+            public["missing_fields"] = [v for v in fields if v in
+                ("desk", "as_of", "metric_name", "verified_event", "goal")]
+        return public
     summary = final_output.get("summary")
     if not isinstance(summary, str) or not summary.strip():
         summary = final_output.get("report")
     if not isinstance(summary, str) or not summary.strip():
-        summary = str(final_output.get("reason") or "").strip() or "任务已完成"
+        summary = str(final_output.get("reason") or "").strip() or "未提供执行摘要"
 
     artifacts: list[dict[str, Any]] = []
     raw_artifacts = final_output.get("artifacts")
@@ -131,7 +153,11 @@ def _sanitize_public_text(value: Any, *, limit: int = 220) -> str:
 class RestBffService:
     """REST BFF facade."""
 
-    async def submit_task(self, *, description: str) -> dict[str, Any]:
+    async def submit_task(
+        self, *, description: str, order: OrderSubmission | None = None
+    ) -> dict[str, Any]:
+        if order is not None and not isinstance(order, OrderSubmission):
+            raise PermissionError("Invalid server binding")
         normalized = description.strip()
         if not normalized:
             raise ValueError("description is required")
@@ -160,7 +186,7 @@ class RestBffService:
         }
 
         execution_task = asyncio.create_task(
-            self._execute_task(task_id=task_id, task_payload=task_payload),
+            self._execute_task(task_id=task_id, task_payload=task_payload, order=order),
             name=f"rest_bff_{task_id}",
         )
         await runtime_store.attach_execution_task(
@@ -307,18 +333,24 @@ class RestBffService:
         *,
         task_id: str,
         task_payload: dict[str, Any],
+        order: OrderSubmission | None = None,
     ) -> None:
         runtime_store = get_runtime_task_store()
         try:
             await runtime_store.mark_running(task_id=task_id, run_id=task_id)
             await runtime_store.set_current_agent(task_id=task_id, agent_id="intent")
-            result = await run_proactive_workflow(task=task_payload)
+            # The REST tracking ID is deliberately separate from the immutable
+            # execution identity. Failure must never fall back to a fresh task.
+            if order is not None:
+                result = await order(task_payload)
+            else:
+                result = await run_proactive_workflow(task=task_payload)
             await runtime_store.finalize_task(task_id=task_id, result=result)
         except Exception as exc:
             logger.exception("REST BFF task execution failed: %s", exc)
             await runtime_store.fail_task(
                 task_id=task_id,
-                error_message=str(exc),
+                error_message="工单处理失败，请核验业务凭证。" if order is not None else str(exc),
             )
         finally:
             await runtime_store.clear_execution_task(task_id=task_id)

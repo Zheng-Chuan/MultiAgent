@@ -27,6 +27,7 @@ from riskagent_backend.services.alert_preflight import (
     binding,
 )
 from riskagent_backend.services.reviewed_alerts import Operator
+from riskagent_backend.services.review_authority import select_reviewer, verify_vote
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,7 @@ class Session:
     fields: dict[str, str] = field(default_factory=dict)
     revision: str = ""
     field_source: str = "service"
+    review_issuer: str | None = None
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,7 @@ class Review:
     digest: str
     approved: bool
     credential: bytes = field(repr=False)
+    assignment_id: str | None = None
 
 
 def blocked(reason, **details):
@@ -127,6 +130,12 @@ class AlertHost:
                 CREATE TABLE IF NOT EXISTS review_votes(
                   task TEXT PRIMARY KEY, command_id TEXT NOT NULL, digest TEXT NOT NULL,
                   approved INTEGER NOT NULL, received_at INTEGER NOT NULL)
+            """)
+
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS review_actors(
+                  task TEXT PRIMARY KEY, command_id TEXT NOT NULL, digest TEXT NOT NULL,
+                  actor TEXT NOT NULL, role TEXT NOT NULL, assignment_id TEXT NOT NULL)
             """)
 
     def _submit_application(self, task_id, owner, step, auth, proposal, cancelled):
@@ -366,16 +375,16 @@ class AlertHost:
             command_id=command["command_id"],
             original_request=frozen["instruction"],
         )
-        answer = self.review(
-            deepcopy(
-                dict(
-                    proposal,
-                    request=instruction,
-                    step_id=step_id,
-                    applicant=auth.subject,
-                )
-            )
-        )
+        packet = dict(proposal, request=instruction, step_id=step_id, applicant=auth.subject)
+        try:
+            selected = select_reviewer(auth, packet)
+        except PermissionError:
+            self._seal(task_id, "rejected")
+            return blocked("rejected", detail="review_authority_unverified")
+        if selected is not None:
+            packet["review_authority"] = selected.facts()
+            packet["assignment_id"] = selected.assignment_id
+        answer = self.review(deepcopy(packet))
         if answer is None:
             self._seal(task_id, "waiting")
             return proposal
@@ -384,10 +393,18 @@ class AlertHost:
         if not isinstance(answer, Review) or type(answer.approved) is not bool:
             self._seal(task_id, "rejected")
             return blocked("rejected")
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("INSERT INTO review_votes VALUES (?,?,?,?,?)",
-                       (task_id, command["command_id"], answer.digest,
-                        int(answer.approved), int(time.time())))
+        try:
+            signer = verify_vote(auth, packet, answer, selected)
+        except PermissionError:
+            signer = None
+        if signer is not None:
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute("INSERT INTO review_actors VALUES (?,?,?,?,?,?)",
+                           (task_id, command["command_id"], answer.digest, signer.operator.subject,
+                            signer.role, signer.assignment_id))
+                db.execute("INSERT INTO review_votes VALUES (?,?,?,?,?)",
+                           (task_id, command["command_id"], answer.digest,
+                            int(answer.approved), int(time.time())))
         with self.dispatch_guard():
             current = self.load(owner, task_id, step_id)
             if (
@@ -405,12 +422,21 @@ class AlertHost:
             ):
                 self._seal(task_id, "revoked")
                 return blocked("revoked")
-            operators = tuple(
-                op for op in current.operators if op.subject != current.subject
-            )
+            if signer is None:
+                self._seal(task_id, "rejected")
+                return blocked("rejected", detail="review_identity_mismatch")
+            try:
+                # A valid vote is not a standing permission. Re-resolve the
+                # same assignment inside the dispatch fence, after refresh.
+                if (select_reviewer(current, packet) != selected
+                        or verify_vote(current, packet, answer, selected) != signer):
+                    raise PermissionError("reviewer changed")
+            except PermissionError:
+                self._seal(task_id, "rejected")
+                return blocked("rejected", detail="review_authority_changed")
             result = dialogue.review(
                 book=current.book,
-                operators=operators,
+                operators=(signer.operator,),
                 credential=answer.credential,
                 approved=answer.approved,
                 digest=answer.digest,

@@ -152,6 +152,38 @@ def annotate(result: dict, intake: Intake | None = None) -> dict:
     return dict(result, intake=trace, business_outcome=outcome)
 
 
+def _approval_matches(result, final, operation, command, digest, actor, state):
+    """The host vote anchors identity. A receipt may corroborate it, never supply it."""
+    execution = result.get("task_graph_execution") or {}
+    receipts = result.get("receipts", execution.get("receipts", []))
+    if not isinstance(receipts, list) or execution.get("receipts", receipts) != receipts:
+        return False
+    writes = [r for r in receipts if r.get("side_effect") or r.get("tool_name") == "write_alert"]
+    approval_only = state == "approval_recorded" and operation in (
+        "dispatching", "verification_failed", "completed"
+    )
+    if not writes:
+        # Loss of the execution receipt does not erase a durable, authenticated vote.
+        return approval_only
+    wire, = writes
+    inputs = wire["inputs"]
+    approval = inputs["approval"]
+    history = wire["approval_trace"]["history"]
+    if not (
+        wire["tool_name"] == "write_alert" and wire["run_id"] == final["task_id"]
+        and wire["command_id"] == command["command_id"]
+        and approval["payload_digest"] == digest and approval["approved"] is True
+        and approval["actor"] == actor and inputs["alert"] == command["params"]["alert"]
+        and inputs["alert_evidence"] == command["params"]["alert_evidence"]
+        and [h["state"] for h in history] in (["pending", "approved"], ["pending", "approved", "resumed"])
+        and all(h["actor"] == actor for h in history[1:])
+    ):
+        return False
+    return approval_only or (
+        state == "executed" and operation == "completed" and _verified_write(final, wire)
+    )
+
+
 def matches_order(path, ticket, instruction, result, state):
     """Confirm the actual service record after the workflow, using the original ticket."""
     final = result["final_output"]
@@ -171,6 +203,11 @@ def matches_order(path, ticket, instruction, result, state):
             vote = db.execute(
                 "SELECT command_id, digest, approved FROM review_votes WHERE task=?", key
             ).fetchone()
+            reviewer = None
+            if state in ("approval_recorded", "executed"):
+                reviewer = db.execute(
+                    "SELECT command_id, digest, actor, role, assignment_id FROM review_actors WHERE task=?", key
+                ).fetchone()
         if state == "application_submitted":
             if not filing or operation or vote:
                 return False
@@ -189,18 +226,13 @@ def matches_order(path, ticket, instruction, result, state):
         digest = binding(command["params"])
         if state == "awaiting_approval":
             return operation[0] == "waiting" and not vote and final["digest"] == digest
-        if state == "approval_recorded":
-            # The operator vote is durable, but no independent write readback.
-            return (vote == (command["command_id"], digest, 1)
-                    and operation[0] in ("dispatching", "verification_failed", "completed"))
-        wire, = [r for r in result["receipts"] if r.get("tool_name") == "write_alert"]
-        return (
-            state == "executed" and operation[0] == "completed"
-            and vote == (command["command_id"], digest, 1)
-            and wire["command_id"] == command["command_id"]
-            and wire["inputs"]["approval"]["payload_digest"] == digest
-            and wire["inputs"]["alert"] == command["params"]["alert"]
-            and wire["inputs"]["alert_evidence"] == command["params"]["alert_evidence"]
-        )
-    except (KeyError, IndexError, ValueError, TypeError, sqlite3.Error):
+        if not reviewer or vote != (command["command_id"], digest, 1) or reviewer[:2] != vote[:2]:
+            return False
+        actor, role, assignment_id = reviewer[2:]
+        if not (isinstance(actor, str) and actor and actor.strip() == actor and actor != ticket.subject
+                and role in ("desk_supervisor", "desk_reviewer")
+                and isinstance(assignment_id, str) and re.fullmatch("[a-f0-9]{64}", assignment_id)):
+            return False
+        return _approval_matches(result, final, operation[0], command, digest, actor, state)
+    except (AttributeError, KeyError, IndexError, ValueError, TypeError, sqlite3.Error):
         return False

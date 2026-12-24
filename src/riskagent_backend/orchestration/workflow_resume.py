@@ -123,7 +123,15 @@ def apply_approval_decision_to_resume_request(
         "nodes": [dict(node) for node in task_graph.get("nodes", []) if isinstance(node, dict)],
         "edges": [dict(edge) for edge in task_graph.get("edges", []) if isinstance(edge, dict)],
     }
-    state = str(approval_decision.get("state") or "approved").strip().lower()
+    # Replay cannot manufacture consent from a note or a partial transport record.
+    raw_state = approval_decision.get("state")
+    state = (raw_state.strip().lower() or "pending") if isinstance(raw_state, str) else "pending"
+    actor = approval_decision.get("actor")
+    if state in {"approved", "resumed"} and (
+        not isinstance(actor, str) or not actor.strip() or actor.strip() != actor
+        or approval_decision.get("approved", True) is not True
+    ):
+        state = "pending"
     for node in cloned_graph["nodes"]:
         if node.get("step_id") != target_step_id:
             continue
@@ -146,6 +154,8 @@ def apply_approval_decision_to_resume_request(
             node["params"] = params
         node_approval = dict(node.get("approval")) if isinstance(node.get("approval"), dict) else {}
         if node_approval.get("required") is True:
+            if "approved" in node_approval:
+                node_approval["approved"] = state in {"approved", "resumed"}
             node_approval.update(
                 {
                     "state": state,

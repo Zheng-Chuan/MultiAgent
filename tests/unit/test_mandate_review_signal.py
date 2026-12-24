@@ -9,6 +9,7 @@ from riskagent_backend.orchestration.alert_host import Review
 from riskagent_backend.orchestration.ticket_intent import ticket_mandate
 from riskagent_backend.services import alert_goal as goals
 from riskagent_backend.services.reviewed_alerts import Operator
+from riskagent_backend.services.review_authority import Appointment
 from tests.unit.test_authenticated_inbox import inbox
 
 ACCEPTED = goals.Intake("write", "accepted", "approval", "agent", True, False)
@@ -50,8 +51,10 @@ def test_no_signal_leak_across_calls():
 @pytest.mark.asyncio
 async def test_rejected_review_stays_rejected_even_with_an_explicit_handoff(tmp_path, monkeypatch):
     adapter, state, _, _ = inbox(tmp_path)
-    approver = Operator("reviewer", frozenset({"EQ"}), state["auth"].expires, b"a" * 32)
-    state["auth"] = replace(state["auth"], instruction=ORDER, operators=(approver,))
+    appointment = Appointment("roster", "reviewer", state["ticket"].task_id, "EQ",
+                              "desk_supervisor", 1, 0, state["auth"].expires, False)
+    approver = Operator("reviewer", frozenset({"EQ"}), state["auth"].expires, b"a" * 32, appointment)
+    state["auth"] = replace(state["auth"], instruction=ORDER, operators=(approver,), review_issuer="roster")
     parse = AsyncMock(return_value=dict(mode="operate", quote=ORDER, condition="approval",
                                       executor="agent", submit=True, resume=False))
     monkeypatch.setattr(goals, "_parse_instruction", parse)
@@ -59,7 +62,7 @@ async def test_rejected_review_stays_rejected_even_with_an_explicit_handoff(tmp_
 
     def reject(app):
         votes.append(app["request"])
-        return Review(app["digest"], False, state["auth"].operators[0].credential)
+        return Review(app["digest"], False, state["auth"].operators[0].credential, app["assignment_id"])
 
     async def workflow(*, task, alert_host):
         mandate = await ticket_mandate(task, alert_host)

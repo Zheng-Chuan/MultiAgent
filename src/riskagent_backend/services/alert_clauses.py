@@ -47,7 +47,10 @@ class FilingScope:
 
 # The recipient and review step must both be explicit. An order to forward
 # information or a mention of a recipient does not create a filing.
-_REVIEWER = r"(?:主管|经理|负责人|审批人|风控|合规|复核|审批)(?:负责人|岗|人员|部门|部)?"
+_REVIEWER = (
+    r"(?:当班|值班|在岗)?(?:风控|风险)?"
+    r"(?:主管|经理|负责人|审批人|风控|合规|复核|审批)(?:负责人|岗|人员|部门|部)?"
+)
 REVIEW_ROUTE = re.compile(
     r"(?:递交|呈交|送交|转交|交|递|送)(?:给|至|到|由)?" + _REVIEWER
     + r"(?:进行|办理)?(?:复核|审批|审核|批准|核准)(?=[，,。；;]|$)"

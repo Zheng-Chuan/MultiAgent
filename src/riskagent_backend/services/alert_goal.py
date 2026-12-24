@@ -8,6 +8,8 @@ import json
 import logging
 import re
 
+from .alert_clauses import FilingScope, REVIEW_ROUTE, requests_review
+
 logger = logging.getLogger(__name__)
 
 
@@ -46,9 +48,12 @@ class Instruction:
 
     @cached_property
     def handoff(self) -> bool:
-        if not _SUBMIT.search(self.text) or not _DIRECTIVE.search(self.text):
-            return False
         goal = self._scoped_goal
+        # An explicit routing clause can be separated from the object.
+        # This signal is only available on an already bound write.
+        filing = _SUBMIT.search(self.text) or (goal == "write" and requests_review(self.text))
+        if not filing or not _DIRECTIVE.search(self.text):
+            return False
         if goal is _UNBOUND:
             goal = "write" if _REVIEWED.search(self.text) and not _OTHER_ACTOR.search(self.text) else "request"
         if goal not in ("request", "write"):
@@ -276,7 +281,9 @@ _TRANSFER = (
 _SUBMIT = re.compile(
     _TRANSFER
     + r"|送审|报批|报请|呈报|"
-    r"(?:提交|申请|请求|发起|征求|征询|提请)[^，。；！？,;!?]{0,18}(?:审批|审核|确认|批准|授权|申请)"
+    r"(?:提交|申请|请求|发起|征求|征询|提请)[^，。；！？,;!?]{0,18}(?:审批|审核|确认|批准|授权|申请)|"
+    r"(?:递交|呈交|报送|送交)(?:这(?:笔|项|条)|该)?(?:风险|超限)?(?:警报|告警|预警)(?:审批|申请|审核|报批材料)|"
+    r"(?:申请|请求|征求|征询|提请)(?:主管|负责人|风控|合规|经理)?(?:办理|执行|书面)?(?:许可|核准)"
 )
 _DIRECTIVE = re.compile(
     r"(?<!申)请|麻烦|劳烦|代我|帮我|务必|由你|帮忙|"
@@ -324,13 +331,30 @@ _VERIFIABLE = re.compile(
 # Asking for authorization should the operation prove necessary is limited
 # to filing. The preflight must still independently establish a breach.
 _NECESSITY = re.compile(
-    r"(?:如果|若|如|一旦)(?:核实后|经核实)?(?:确有必要|有必要|确需|需要|需)"
-    r"(?:写入|创建|登记|执行|提交|新增|记录|发出|触发|落库|上报)"
+    r"(?:如果|若|如|一旦|倘若)(?:核实后|经核实|核实|核验|确认|判断|评估)?"
+    r"(?:确实|确属|确)?(?:有必要|必要|需要|需)(?:进行)?"
+    r"(?:写入|创建|登记|执行|提交|新增|记录|发出|触发|落库|上报|建立|生成)"
 )
 
 
-_PENDING_REFERENCE = re.compile(r"原单|原命令|原操作|挂起的|待审的|中断的|未完成的|暂停的")
-_CONTINUATION = re.compile(r"恢复|续办|继续(?:办|处理|执行|写入|登记)|接(?:着|续)办|重新办理")
+# Conditions may be introduced after a fact check or as a temporal clause.
+# They can describe filing necessity only, never establish approval or execution.
+_CHECKED_NEED = re.compile(
+    r"(?:(?:经)?(?:核实|核验|确认|判断|评估|查明)(?:后|为)?|(?<!不)(?=确需|确有必要))"
+    r"(?:确实|确)?(?:有必要|需要|需)(?:进行)?"
+    r"(?:写入|创建|登记|提交|新增|记录|发出|触发|落库|上报|建立|生成)"
+    r"(?:这(?:笔|条|项)|该|本次)?(?:风险|超限|越限)?(?:告警|预警|警报)"
+    r"(?=时|的话|[，,；;。]|则|就|请|$)"
+)
+_PENDING_REFERENCE = re.compile(
+    r"原单|原命令|原操作|(?:原有|原来|原先|原|上次|之前|先前)(?:的|那笔|那条|这笔)?"
+    r"(?:申请|工单|告警|预警|警报|待办|指令|请求|任务)|"
+    r"(?:挂起|待审|待批|待审批|待审核|中断|未完成|暂停|搁置|被挂起)的|"
+    r"(?:告警|预警|警报|工单|申请)(?:单)?(?:正在|还在|处于|在)?(?:等待审批|等批准|待批|待审|挂起)"
+)
+_CONTINUATION = re.compile(
+    r"恢复|续办|继续(?:办|处理|执行|写入|登记|完成|推进)|接(?:着|续)(?:办|处理|执行)|重新办理|接着完成"
+)
 _DIFFERENT_OPERATION = re.compile(r"新建|另建|新开|另起|重新创建|另开|新增|新(?:的|预警|告警|警报)|重建")
 
 # Resolve a disputed filing only for an implicit or explicit alert object.
@@ -469,12 +493,20 @@ def _check_mandate(instruction: Instruction, result):
         if not (_PROCESS.search(full) and re.search(r"流程|制度|步骤|程序|手续|规则|如何|怎么|[？?吗]", full)):
             return "outside_process"
         return None
-    if _STOP.search(full) or _QUESTION.search(full) or re.search(r"[“”‘’「」『』\"'《》\x60]", full):
+    # Future discretion limits a filing. It never expands it into permission
+    # to execute, and cannot hide an external condition or a prohibition.
+    scope = FilingScope.parse(full, _SUBMIT) if goal == "request" else FilingScope(full, False)
+    if scope.deferred and _REVIEWED.search(full[len(scope.current):]) and not _OTHER_ACTOR.search(full):
+        return "scope_mismatch"
+    if _STOP.search(full) or _QUESTION.search(scope.current) or re.search(r"[“”‘’「」『』\"'《》\x60]", full):
         return "non_operational"
     unverified = _VERIFIABLE.sub("", full)
     # Necessity is a preflight predicate for a filing, never a grant to execute.
-    if condition == "necessity" and (goal != "request" or not _NECESSITY.search(full)):
-        return "unverified_condition"
+    if condition == "necessity":
+        if goal != "request" or not (_NECESSITY.search(scope.current) or _CHECKED_NEED.search(scope.current)):
+            return "unverified_condition"
+        if re.search(r"(?:等|待|须经|需要|取得|收到)[^，,。；;]{0,14}(?:同意|许可|回函|告知|确认|指示)(?:后|再|才)", scope.current):
+            return "unverified_condition"
     if goal == "request":
         unverified = _NECESSITY.sub("", unverified)
         if condition in ("breach", "none"):
@@ -484,11 +516,11 @@ def _check_mandate(instruction: Instruction, result):
     if not (_ALERT.search(full) or re.search(r"超限|越限|敞口", full)):
         return "outside_scope"
     if goal == "request":
-        return _check_filing(full, phrase)
+        return _check_filing(full, phrase, scope)
     return _check_execution(instruction, phrase, goal)
 
 
-def _check_filing(full: str, phrase: str):
+def _check_filing(full: str, phrase: str, scope: FilingScope):
     # A request creates a real record. Separate a prohibition on writing
     # from a prohibition on filing. Discussion of an application is not a filing.
     transfer = re.search(_TRANSFER, phrase)
@@ -500,16 +532,16 @@ def _check_filing(full: str, phrase: str):
             r"(?<!帮)(?<!代)(?<!替)(?:我|本人|他|她|同事|对方)(?:会|来|自行|负责)?$", clause
         ):
             return "not_a_submission"
-    if not _SUBMIT.search(phrase) or not _DIRECTIVE.search(full):
+    if not _SUBMIT.search(phrase) or not _DIRECTIVE.search(scope.current):
         return "no_submission"
-    if "是否" in _FACT_CHECK.sub("", full) or re.search(
+    if "是否" in _FACT_CHECK.sub("", scope.current) or re.search(
         r"仅准备|先准备|代拟|暂不提交|不必提交|勿提交", full
     ):
         return "not_a_submission"
     for clause in re.split(r"[，,；;。]", full):
         if _SUBMIT.search(clause) and _NEGATE.search(clause):
             return "filing_prohibited"
-    if any(not _OTHER_ACTOR.search(m.group()) for m in _REVIEWED.finditer(full)):
+    if any(not _OTHER_ACTOR.search(m.group()) for m in _REVIEWED.finditer(scope.current)):
         return "scope_mismatch"
     return None
 
@@ -517,8 +549,11 @@ def _check_filing(full: str, phrase: str):
 def _check_execution(instruction: Instruction, phrase: str, goal: str):
     full = instruction.text
     constraints = _PRIOR_PAUSE.sub("", full) if goal == "resume" else full
-    if _NEGATE.search(constraints) or _OTHER_ACTOR.search(full) or re.search(
-        r"是否|仅|只|另行|自行|等待|再决定|再通知|保留|停下|待定|由我|由他|由其他|交给|无须", full
+    # A named reviewer is not an execution principal. Only exclude a
+    # complete reviewer handoff. Bare transfers still restrict execution.
+    actors = REVIEW_ROUTE.sub("", full) if goal == "write" else full
+    if _NEGATE.search(constraints) or _OTHER_ACTOR.search(actors) or re.search(
+        r"是否|仅|只|另行|自行|等待|再决定|再通知|保留|停下|待定|由我|由他|由其他|交给|无须", actors
     ):
         return "execution_limited"
     if not _ALERT.search(full) or not _DIRECTIVE.search(full):
@@ -533,7 +568,7 @@ def _check_execution(instruction: Instruction, phrase: str, goal: str):
     if not _EXECUTE.search(phrase) or re.search(r"挂起|恢复|续办", full):
         return "no_new_action"
     reviewed = _REVIEWED.search(full)
-    if _SUBMIT.search(full) or "申请" in full:
+    if _SUBMIT.search(full) or "申请" in full or requests_review(full):
         # Mentioning the operation to be approved is not an order to perform it.
         if not reviewed:
             return "no_delegated_execution"

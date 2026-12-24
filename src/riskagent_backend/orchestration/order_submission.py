@@ -141,7 +141,7 @@ class OrderSubmission:
 
     async def run(self, instruction: str, *, continuation_id: str | None = None):
         with observe_intake() as observations:
-            result = await self._route(instruction, continuation_id)
+            result = await self._route(instruction, continuation_id, observations)
         # Missing evidence stays missing. No synthetic intent on early returns.
         result = annotate(result, observations[0] if len(observations) == 1 else None)
         state = result.get("business_outcome", {}).get("business_state")
@@ -156,7 +156,7 @@ class OrderSubmission:
             result["business_outcome"] = public_state(state)
         return result
 
-    async def _route(self, instruction: str, continuation_id: str | None):
+    async def _route(self, instruction: str, continuation_id: str | None, observations):
         if type(instruction) is not str or not instruction.strip():
             return {"status": "blocked", "final_output": {"decision": "denied"}, "receipts": []}
         if self.inbox_owner is not None:
@@ -173,7 +173,10 @@ class OrderSubmission:
             if goal not in ("request", "write", "resume"):
                 return {"status": "blocked", "final_output": {
                     "decision": "needs_clarification", "missing_fields": ["goal"]}, "receipts": []}
-            with instruction_scope(instruction, goal):
+            # This invocation owns the observation list. Do not inherit a
+            # decision from another request, even for identical wording.
+            intake = observations[0] if len(observations) == 1 else None
+            with instruction_scope(instruction, goal, intake=intake):
                 return await self._submit(instruction, continuation_id)
         return await self._submit(instruction, continuation_id)
 

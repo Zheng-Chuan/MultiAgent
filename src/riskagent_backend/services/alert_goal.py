@@ -27,6 +27,7 @@ class Instruction:
 
     source: str
     _scoped_goal: object = field(default=_UNBOUND)
+    _review_requested: bool = False
 
     @cached_property
     def text(self) -> str:
@@ -49,9 +50,14 @@ class Instruction:
     @cached_property
     def handoff(self) -> bool:
         goal = self._scoped_goal
-        # An explicit routing clause can be separated from the object.
-        # This signal is only available on an already bound write.
-        filing = _SUBMIT.search(self.text) or (goal == "write" and requests_review(self.text))
+        # Submission and execution sometimes occur in separate sentences.
+        # A confirmed intake can name the next step only when the whole text
+        # still requires an approval before execution. This is not a grant.
+        filing = _SUBMIT.search(self.text) or (
+            goal == "write" and (
+                requests_review(self.text) or (self._review_requested and _REVIEWED.search(self.text))
+            )
+        )
         if not filing or not _DIRECTIVE.search(self.text):
             return False
         if goal is _UNBOUND:
@@ -92,8 +98,15 @@ def instruction_for(content: str) -> Instruction:
 
 
 @contextmanager
-def instruction_scope(text, goal):
-    token = _interpretation.set(Instruction(text, goal))
+def instruction_scope(text, goal, *, intake=None):
+    # Never infer an approval requirement from client slots or a prior turn.
+    # No intake field is used to select a goal or to authorize its execution.
+    review_requested = (
+        isinstance(intake, Intake) and intake.goal == goal == "write"
+        and intake.reason == "accepted" and intake.executor == "agent"
+        and intake.submit is True and intake.resume is False
+    )
+    token = _interpretation.set(Instruction(text, goal, review_requested))
     try:
         yield
     finally:

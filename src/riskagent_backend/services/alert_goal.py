@@ -134,9 +134,13 @@ class Intake:
     executor: str
     submit: bool
     resume: bool
+    review_issue: str | None = None
 
     def audit(self):
-        return asdict(self)
+        result = asdict(self)
+        if self.review_issue is None:
+            result.pop("review_issue")
+        return result
 
 
 # One observer per authenticated call. A continuation never inherits a previous
@@ -154,7 +158,7 @@ def observe_intake():
         _observer.reset(token)
 
 
-def _record(goal, reason, fields=None):
+def _record(goal, reason, fields=None, *, review_issue=None):
     fields = fields or {}
     condition, actor = fields.get("condition"), fields.get("executor")
     observed = _observer.get()
@@ -163,9 +167,12 @@ def _record(goal, reason, fields=None):
             goal, reason,
             condition if condition in ("none", "breach", "necessity", "approval", "other") else "unknown",
             actor if actor in ("none", "other", "agent", "unclear") else "unknown",
-            fields.get("submit") is True, fields.get("resume") is True,
+            fields.get("submit") is True, fields.get("resume") is True, review_issue,
         ))
-    logger.info("alert_intake outcome=%s reason=%s", goal, reason)
+    if review_issue is not None:
+        logger.info("alert_intake outcome=%s reason=%s review_issue=%s", goal, reason, review_issue)
+    else:
+        logger.info("alert_intake outcome=%s reason=%s", goal, reason)
     return goal
 
 
@@ -242,6 +249,22 @@ async def _parse_instruction(prompt, content, stage):
     return json.loads(extract_first_text(reply), object_pairs_hook=_unique_fields)
 
 
+def _review_issue(text, review, condition, action):
+    """Identify the first failed filing check. Never return a model-supplied value."""
+    if not isinstance(review, dict) or set(review) != {"goal", "condition", "quote"}:
+        return "schema"
+    if review["goal"] != "request":
+        return "abstained" if review["goal"] == "uncertain" else "invalid_goal"
+    if review["condition"] != condition:
+        return "condition_mismatch"
+    boundary = _boundary(text, review)
+    if boundary is not None:
+        return "boundary_" + boundary
+    if review["quote"] not in action:
+        return "outside_action"
+    return None
+
+
 async def interpret_instruction(text):
     """Interpret one mandate. Reconcile a disputed filing at most once, never a write."""
     from riskagent_backend.llm import LLMError
@@ -256,17 +279,12 @@ async def interpret_instruction(text):
                 review = await _parse_instruction(
                     _FILING_REVIEW, json.dumps(clauses, ensure_ascii=False), "filing_review",
                 )
-                if (
-                    isinstance(review, dict)
-                    and review.get("goal") == "request"
-                    and review.get("condition") == condition
-                    and _boundary(text, review) is None
-                    and review["quote"] in clauses["action_clause"]
-                ):
+                issue = _review_issue(text, review, condition, clauses["action_clause"])
+                if issue is None:
                     return _record("request", "filing_rechecked", dict(
                         condition=condition, executor="none", submit=True, resume=False,
                     ))
-                reason = "filing_conflict"
+                return _record("uncertain", "filing_conflict", result, review_issue=issue)
     except (ValueError, TimeoutError, LLMError, TypeError):
         return _record("uncertain", "invalid_response")
     return _record(goal, reason, result if isinstance(result, dict) else None)

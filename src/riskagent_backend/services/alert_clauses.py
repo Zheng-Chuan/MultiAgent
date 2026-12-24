@@ -57,6 +57,37 @@ REVIEW_ROUTE = re.compile(
 )
 
 
+# Delivery of the result to the authenticated caller is distinct from
+# entrusting the operation to somebody. Do not strip a prefix of an object,
+# partial actor, external addressee, condition or second command.
+_RETURN_TO_CALLER = re.compile(
+    r"(?:再|随后|并|然后|最后|完成后|办完后|办妥后)?(?:请)?(?:将|把)?"
+    r"(?:本次|该笔|本笔)?(?:办理|执行|业务|操作|处理|入库|登记|写入)?(?:的)?"
+    r"(?:回执|回单|凭证|确认单|结果|编号|流水号|受理号)"
+    r"(?:原样|直接)?(?:交给|交还给|发给|返回给|送给|转交给|提供给)(?:我|本人)"
+)
+
+
+_RESULT_TRANSFER = re.compile(
+    r"(?:回执|回单|凭证|确认单|流水号|受理号|办理结果|执行结果)"
+    r"(?:原样|直接)?(?:交给|交还给|发给|返回给|送给|转交给|提供给)"
+)
+
+
+def execution_principals(text: str, *, resume: bool) -> str | None:
+    """View for actor checks only. Never remove the sole action or grant authority."""
+    clauses = _BOUNDARY.split(text)
+    for i, clause in enumerate(clauses):
+        if i and _RETURN_TO_CALLER.fullmatch(clause):
+            clauses[i] = ""
+        elif _RESULT_TRANSFER.search(clause):
+            # This service only returns the receipt to the caller. Never
+            # silently assume authority for a further distribution request.
+            return None
+    visible = "，".join(clauses)
+    return visible if resume else REVIEW_ROUTE.sub("", visible)
+
+
 def requests_review(text: str) -> bool:
     """Classify the next step of an already verified execution mandate only."""
     return bool(REVIEW_ROUTE.search(text) or re.search(

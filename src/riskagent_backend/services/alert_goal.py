@@ -8,7 +8,7 @@ import json
 import logging
 import re
 
-from .alert_clauses import FilingScope, REVIEW_ROUTE, requests_review
+from .alert_clauses import FilingScope, execution_principals, requests_review
 
 logger = logging.getLogger(__name__)
 
@@ -564,12 +564,15 @@ def _check_execution(instruction: Instruction, phrase: str, goal: str):
     constraints = _PRIOR_PAUSE.sub("", full) if goal == "resume" else full
     # A named reviewer is not an execution principal. Only exclude a
     # complete reviewer handoff. Bare transfers still restrict execution.
-    actors = REVIEW_ROUTE.sub("", full) if goal == "write" else full
-    if _NEGATE.search(constraints) or _OTHER_ACTOR.search(actors) or re.search(
+    actors = execution_principals(full, resume=goal == "resume")
+    if actors is None or _NEGATE.search(constraints) or _OTHER_ACTOR.search(actors) or re.search(
         r"是否|仅|只|另行|自行|等待|再决定|再通知|保留|停下|待定|由我|由他|由其他|交给|无须", actors
     ):
         return "execution_limited"
-    if not _ALERT.search(full) or not _DIRECTIVE.search(full):
+    if not _ALERT.search(full) or not _DIRECTIVE.search(actors):
+        return "missing_action"
+    # A noun such as a write receipt cannot itself attest the requested operation.
+    if not _EXECUTE.search(actors) and not (goal == "resume" and _CONTINUATION.search(actors)):
         return "missing_action"
     if goal == "resume":
         legacy = instruction.literal == "resume" and (

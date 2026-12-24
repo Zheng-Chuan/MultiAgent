@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from riskagent_backend.orchestration.ticket_intent import ticket_mandate
 from riskagent_backend.orchestration.workflow_agent_results import (
     ensure_proactive_result,
     require_successful_agent_result,
@@ -39,16 +40,23 @@ async def recognize_intent_and_retrieve_memory(
     intent_task = dict(task)
     for _key in ("benchmark_config", "memory_enabled", "private_memory_enabled", "baseline_mode"):
         intent_task.pop(_key, None)
-    intent_result = require_successful_agent_result(
-        ensure_proactive_result(
-            await intent_agent.recognize(
-                task=intent_task,
-                metadata={"intent_isolation": True, "instruction": "你的任务是识别用户意图,不要参考历史记忆或 shared memory 中的内容."},
+    # The intake model already resolved this instruction. Reinterpreting
+    # it as a generic task would let the planner and the audit trail disagree.
+    mandate = await ticket_mandate(intent_task, alert_host)
+    state.alert_mandate = mandate
+    if mandate is not None:
+        intent_result = mandate.as_intent()
+    else:
+        intent_result = require_successful_agent_result(
+            ensure_proactive_result(
+                await intent_agent.recognize(
+                    task=intent_task,
+                    metadata={"intent_isolation": True, "instruction": "你的任务是识别用户意图,不要参考历史记忆或 shared memory 中的内容."},
+                ),
+                agent_name="intent",
             ),
             agent_name="intent",
-        ),
-        agent_name="intent",
-    )
+        )
     logger.info("[ProactiveWorkflow] Intent recognized: %s", intent_result.output.get('primary_intent_type'))
     await runtime_task_store.set_current_agent(task_id=state.task_id, agent_id="orchestrator")
 

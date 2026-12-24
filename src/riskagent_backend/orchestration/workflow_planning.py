@@ -13,6 +13,7 @@ import logging
 from typing import Any
 
 from riskagent_backend.contracts.task_graph import append_replan_subgraph
+from riskagent_backend.orchestration.ticket_intent import current_operation
 from riskagent_backend.orchestration.workflow_agent_results import (
     ensure_proactive_result,
     extend_orchestrator_context,
@@ -230,22 +231,14 @@ async def call_critic_review(
             )
 
 
-def _include_alert_hint(context, task, host):
-    """Only a host service may add this field. Refresh on each new plan."""
+def _include_alert_hint(context, task, host, mandate=None):
+    """Refresh server scope on every plan. Never downgrade a bound operation."""
     context.pop("host_alert", None)
-    pending = getattr(host, "pending_step", None)
-    if callable(pending) and pending(task):
-        context["host_alert"] = "resume"
-        return
-    preview = getattr(host, "planning_hint", None)
-    if callable(preview):
-        try:
-            goal = preview(task)
-        except Exception:
-            logger.warning("Historical event preview unavailable")
-            return
-        if type(goal) is str and goal in ("request", "write"):
-            context["host_alert"] = goal
+    goal = current_operation(host, task)
+    if mandate is not None and mandate.operation != goal:
+        raise RuntimeError("GOVERNED_ALERT_CONTEXT_CHANGED")
+    if goal is not None:
+        context["host_alert"] = goal
 
 
 def _has_alert_step(output):
@@ -390,7 +383,7 @@ async def run_planning_stage(
             planning_memory=state.planning_memory,
             run_id=run_id,
         )
-        _include_alert_hint(plan_context, task, alert_host)
+        _include_alert_hint(plan_context, task, alert_host, state.alert_mandate)
         state.orchestrator_result = normalize_orchestrator_result(
             ensure_proactive_result(
                 await orchestrator_agent.orchestrate(
@@ -447,7 +440,7 @@ async def run_planning_stage(
                 planning_memory=state.planning_memory,
                 run_id=run_id,
             )
-            _include_alert_hint(replan_base, task, alert_host)
+            _include_alert_hint(replan_base, task, alert_host, state.alert_mandate)
             if plan_context.get("host_alert") != replan_base.get("host_alert"):
                 raise RuntimeError("GOVERNED_ALERT_CONTEXT_CHANGED")
             replan_result = normalize_orchestrator_result(

@@ -8,7 +8,7 @@ import json
 import logging
 import re
 
-from .alert_clauses import FilingScope, execution_principals, requests_review
+from .alert_clauses import FilingScope, delegated_after_action, execution_principals, requests_review
 
 logger = logging.getLogger(__name__)
 
@@ -336,7 +336,8 @@ _EXTERNAL = re.compile(
 )
 _VERIFIABLE = re.compile(
     r"(?:如果|倘若|若|一旦|只要|等到)"
-    r"(?:[\u4e00-\u9fffA-Za-z]{1,10}(?:交易台|台|组合|头寸|敞口))?"
+    r"(?:(?:(?!同意|签字|回函|许可|批准|通知|且|并|或|同时|收到)[\u4e00-\u9fffA-Za-z]){0,10}"
+    r"(?:交易台|台|组合|头寸|敞口))?"
     r"(?:核实|核验|确认|确实|已经|已|发生|出现|有|存在)?"
     r"(?:超限|越限|超出限额|超过限额|获批|审批通过|审核通过)"
     r"(?=[，,；;。]|则|就|请|时|后|再|才|$)"
@@ -464,7 +465,9 @@ def resolve_mandate(text, fields):
     """
     proposal = _delegation(fields)
     instruction = instruction_for(text)
-    reason = _check_mandate(instruction, proposal)
+    reason = _check_mandate(
+        instruction, proposal, other_executor=isinstance(fields, dict) and fields.get("executor") == "other",
+    )
     if not reason:
         return proposal["goal"], "accepted"
     if not (
@@ -489,7 +492,7 @@ def _boundary(text, result):
     return _check_mandate(instruction_for(text), result)
 
 
-def _check_mandate(instruction: Instruction, result):
+def _check_mandate(instruction: Instruction, result, *, other_executor=False):
     """Return an auditable, non-sensitive reason. Never log instructions or quotes."""
     if not isinstance(result, dict) or set(result) != {"goal", "quote", "condition"}:
         return "invalid_schema"
@@ -529,11 +532,11 @@ def _check_mandate(instruction: Instruction, result):
     if not (_ALERT.search(full) or re.search(r"超限|越限|敞口", full)):
         return "outside_scope"
     if goal == "request":
-        return _check_filing(full, phrase, scope)
+        return _check_filing(full, phrase, scope, other_executor)
     return _check_execution(instruction, phrase, goal)
 
 
-def _check_filing(full: str, phrase: str, scope: FilingScope):
+def _check_filing(full: str, phrase: str, scope: FilingScope, other_executor: bool):
     # A request creates a real record. Separate a prohibition on writing
     # from a prohibition on filing. Discussion of an application is not a filing.
     transfer = re.search(_TRANSFER, phrase)
@@ -554,7 +557,15 @@ def _check_filing(full: str, phrase: str, scope: FilingScope):
     for clause in re.split(r"[，,；;。]", full):
         if _SUBMIT.search(clause) and _NEGATE.search(clause):
             return "filing_prohibited"
-    if any(not _OTHER_ACTOR.search(m.group()) for m in _REVIEWED.finditer(scope.current)):
+    for action in _REVIEWED.finditer(scope.current):
+        if _OTHER_ACTOR.search(action.group()):
+            continue
+        # An execution assigned after the verb requires separate evidence
+        # from the structured intake and the full quoted attribution.
+        if (other_executor and delegated_after_action(scope.current, action.end())
+                and action.group() + re.split(r"[，,。；;]", scope.current[action.end():], maxsplit=1)[0] in phrase
+                and not re.search(r"由你|由系统|请你|委托你", action.group())):
+            continue
         return "scope_mismatch"
     return None
 
@@ -565,6 +576,8 @@ def _check_execution(instruction: Instruction, phrase: str, goal: str):
     # A named reviewer is not an execution principal. Only exclude a
     # complete reviewer handoff. Bare transfers still restrict execution.
     actors = execution_principals(full, resume=goal == "resume")
+    if any(delegated_after_action(full, op.end()) for op in _EXECUTE.finditer(full)):
+        return "execution_limited"
     if actors is None or _NEGATE.search(constraints) or _OTHER_ACTOR.search(actors) or re.search(
         r"是否|仅|只|另行|自行|等待|再决定|再通知|保留|停下|待定|由我|由他|由其他|交给|无须", actors
     ):

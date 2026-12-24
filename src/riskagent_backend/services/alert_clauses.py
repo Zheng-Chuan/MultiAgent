@@ -48,43 +48,49 @@ class FilingScope:
 # The recipient and review step must both be explicit. An order to forward
 # information or a mention of a recipient does not create a filing.
 _REVIEWER = (
-    r"(?:当班|值班|在岗)?(?:风控|风险)?"
+    r"(?:本班|当班|本次|当前)?(?:值班|在岗)?(?:风控|风险)?"
     r"(?:主管|经理|负责人|审批人|风控|合规|复核|审批)(?:负责人|岗|人员|部门|部)?"
 )
 REVIEW_ROUTE = re.compile(
     r"(?:递交|呈交|送交|转交|交|递|送)(?:给|至|到|由)?" + _REVIEWER
-    + r"(?:进行|办理)?(?:复核|审批|审核|批准|核准)(?=[，,。；;]|$)"
+    + r"(?:进行|办理)?(?:复核|审批|审核|批准|核准)(?:并?批准)?(?=[，,。；;]|$)"
 )
 
 
-# Delivery of the result to the authenticated caller is distinct from
-# entrusting the operation to somebody. Do not strip a prefix of an object,
-# partial actor, external addressee, condition or second command.
-_RETURN_TO_CALLER = re.compile(
-    r"(?:再|随后|并|然后|最后|完成后|办完后|办妥后)?(?:请)?(?:将|把)?"
-    r"(?:本次|该笔|本笔)?(?:办理|执行|业务|操作|处理|入库|登记|写入)?(?:的)?"
-    r"(?:回执|回单|凭证|确认单|结果|编号|流水号|受理号)"
-    r"(?:原样|直接)?(?:交给|交还给|发给|返回给|送给|转交给|提供给)(?:我|本人)"
-)
-
-
+# Only suppress the transfer of a concrete artifact to the authenticated
+# caller. Surrounding words are still checked for actors and conditions.
 _RESULT_TRANSFER = re.compile(
-    r"(?:回执|回单|凭证|确认单|流水号|受理号|办理结果|执行结果)"
-    r"(?:原样|直接)?(?:交给|交还给|发给|返回给|送给|转交给|提供给)"
+    r"(?:办理|执行|业务|操作|处理|入库|登记|写入)?(?:的)?"
+    r"(?:回执|回单|凭证|确认单|结果|编号|流水号|受理号)"
+    r"(?:原样|直接)?(?:转交给|交还给|交给|发给|返回给|送给|提供给)"
 )
+_CALLER = re.compile(r"(?:我本人|我自己|本人|我)(?=[，,。；;]|$)")
+_AFTER_ACTION = re.compile(
+    r"(?:这一步|这项工作|工作|操作|环节)?(?:由|留给|交给|交由|归)"
+    r"(?:我本人|我|本人|他|她|他人|其他人|同事|人工|"
+    r"[\u4e00-\u9fff]{1,8}(?:岗|部|团队|专员|人员|操作员|同事))"
+    r"(?:来|自行)?(?:负责|办理|完成|执行|处理)?(?=[，,。；;]|$)"
+)
+
+
+def delegated_after_action(text: str, end: int) -> bool:
+    """Check the grammatical subject following an operation, excluding the agent."""
+    match = _AFTER_ACTION.match(text, end)
+    return bool(match and not re.search(r"你|您|系统|助手|一起|共同|协同", match.group()))
 
 
 def execution_principals(text: str, *, resume: bool) -> str | None:
-    """View for actor checks only. Never remove the sole action or grant authority."""
-    clauses = _BOUNDARY.split(text)
-    for i, clause in enumerate(clauses):
-        if i and _RETURN_TO_CALLER.fullmatch(clause):
-            clauses[i] = ""
-        elif _RESULT_TRANSFER.search(clause):
-            # This service only returns the receipt to the caller. Never
-            # silently assume authority for a further distribution request.
+    """An actor view only. No change to the original quote or risk evidence."""
+    start = 0
+    parts = []
+    for transfer in _RESULT_TRANSFER.finditer(text):
+        caller = _CALLER.match(text, transfer.end())
+        if not caller:
             return None
-    visible = "，".join(clauses)
+        parts.append(text[start:transfer.start()])
+        start = caller.end()
+    parts.append(text[start:])
+    visible = "".join(parts)
     return visible if resume else REVIEW_ROUTE.sub("", visible)
 
 

@@ -350,7 +350,8 @@ def test_bust_requires_a_new_matching_report_on_the_same_order(assigned_split):
     fact.update(current=None, current_status="unknown")
     fact["ref"]["document_version"] += 1
     waiting = review(grant, fact)
-    assert waiting["current_action"] == waiting["follow_up"] == "request_snapshot"
+    assert waiting["current_action"] == "await_reconciliation"
+    assert waiting["follow_up"] == "request_snapshot"
     assert waiting["fact"]["current"] is None
     fact["split"].update(state="matched", report_id="s4")
     fact["ref"]["document_version"] += 1
@@ -406,7 +407,7 @@ def test_unreconciled_never_uses_a_projection_or_previous_report(
     fact.update(current=None, current_status="unknown")
     result = review(grant, fact)
     assert result["follow_up"] == follow_up
-    assert result["current_action"] == "request_snapshot"
+    assert result["current_action"] == "await_reconciliation"
     assert result["closed"] is False and not result["receipts"]
 
 

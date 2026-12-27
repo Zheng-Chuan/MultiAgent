@@ -294,6 +294,7 @@ def _triage(grant, fact):
     _check_scope(grant, fact)
     _check_reports(grant, fact)
     order = grant.order
+    current_action = _CURRENT[fact["current_status"]]
     identity = [
         fact["schema"],
         order.owner,
@@ -305,6 +306,10 @@ def _triage(grant, fact):
         follow_up = _single_follow_up(grant, fact)
     else:
         follow_up = _split_follow_up(grant, fact)
+        # For an unmatched order only follow_up identifies the missing evidence.
+        # A report may already be available, ahead of our execution receipts.
+        if fact["current_status"] == "unknown":
+            current_action = "await_reconciliation"
         identity.append(grant.order_id)
     tracking_id = fingerprint(identity)
     return dict(
@@ -315,7 +320,7 @@ def _triage(grant, fact):
         tracking_id=tracking_id,
         version_id=fingerprint([tracking_id, fact]),
         close_action=_CLOSE[fact["close_status"]],
-        current_action=_CURRENT[fact["current_status"]],
+        current_action=current_action,
         follow_up=follow_up,
     )
 

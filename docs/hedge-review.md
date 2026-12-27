@@ -41,13 +41,13 @@ review = review_hedge(resolve=load_current_assignment, read=bound_hedge_source)
 | `mismatch` | `reconcile_snapshot`，核对持仓明细和报告的差异 |
 | `matched` | `check_residual`，检查正式报告中的剩余敞口 |
 
-只有 `matched` 可引用当前正式报告。其他状态均为 `current_status=unknown`，此时 `current_action=request_snapshot` 表明当前风险仍需报告确认，具体应优先补哪类资料见 `follow_up`。核查入口不接收原始事件，不自行计数成交或重算敞口，没有自动唤醒、交易作废和销警权限。
+只有 `matched` 可引用当前正式报告。其他拆单状态均为 `current_status=unknown`、`current_action=await_reconciliation`，暂停风险判断。只按 `follow_up` 指明的缺口补证。例如报告领先时应补交易回报，重复索取相同报告无法查清风险。核查入口不接收原始事件，不自行计数成交或重算敞口，没有自动唤醒、交易作废和销警权限。
 
 ## 读懂输出
 
 - `status=reviewed` 表示这次证据核查完成。`closed=False`、`receipts=[]`，不会修改预警、提额、审批或下单。
 - `close_action` 指定保留初报、继续调查或另记正式更正。保留或更正的报告是否超限见 `fact.close.breached`。
-- `current_action` 只针对独立的后续截面。缺少截面则请求补充，仍超限则建议升级，限额内则记录此次观察。不能据此证明风险已恢复或已批准。单笔核查的 `fact.bridge` 记录该截面是否纳入相关持仓及各项有符号变化，无法比较时为空。
+- `current_action` 只针对独立的后续截面。单笔缺报告则请求补充，拆单未对账则待核。确认超限则建议升级，限额内则记录此次观察。不能据此证明风险已恢复或已批准。单笔核查的 `fact.bridge` 记录该截面是否纳入相关持仓及各项有符号变化，无法比较时为空。
 - `follow_up` 指定仍需核实的事项。下表列出单笔核查的建议，故障责任和市场原因仍需单独核实。
 
 | 事实标签 | 跟进事项 |

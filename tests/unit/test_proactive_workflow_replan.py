@@ -1,4 +1,5 @@
 import asyncio
+import pytest
 import sys
 from unittest.mock import patch
 from pathlib import Path
@@ -13,9 +14,10 @@ from riskagent_backend.orchestration.proactive_workflow import ProactiveBackEndW
 from riskagent_backend.orchestration.workflow_resume import validate_resume_request_completeness
 
 
-def test_proactive_workflow_replans_when_critic_rejects():
+@pytest.mark.parametrize("accept_revision", [True, False])
+def test_proactive_workflow_replans_when_critic_rejects(accept_revision):
     workflow = ProactiveBackEndWorkflow()
-    calls = {"orchestrate": 0}
+    calls = {"orchestrate": 0, "reviews": 0, "old": 0, "revised": 0}
 
     async def _noop():
         return None
@@ -72,6 +74,9 @@ def test_proactive_workflow_replans_when_critic_rejects():
         )
 
     async def _fake_critic(*, task, orchestrator):
+        calls["reviews"] += 1
+        if calls["reviews"] > 1:
+            return ProactiveAgentResult(ok=True, output={"ok": accept_revision})
         return ProactiveAgentResult(
             ok=True,
             output={
@@ -82,12 +87,14 @@ def test_proactive_workflow_replans_when_critic_rejects():
         )
 
     async def _fake_engineer(*, task, context=None):
+        calls["old"] += 1
         return ProactiveAgentResult(
             ok=True,
             output={"summary": "系统侧初步判断正常"},
         )
 
     async def _fake_analyst(*, task, context=None):
+        calls["revised"] += 1
         return ProactiveAgentResult(
             ok=True,
             output={"report": "业务侧确认存在中等风险敞口"},
@@ -110,6 +117,11 @@ def test_proactive_workflow_replans_when_critic_rejects():
         )
     )
 
+    assert calls["old"] == 0 and calls["reviews"] >= 2
+    if not accept_revision:
+        assert result["status"] != "completed" and calls["revised"] == 0
+        return
+    assert calls["revised"] == 1
     assert result.get("status") == "completed"
     assert calls["orchestrate"] == 2
     replan = result.get("replan") or {}
@@ -118,6 +130,7 @@ def test_proactive_workflow_replans_when_critic_rejects():
 
     task_graph = result.get("task_graph") or {}
     step_ids = {node.get("step_id") for node in task_graph.get("nodes", [])}
+    assert "s1" not in step_ids and "s2" not in step_ids
     assert "rp1" in step_ids
     assert "rp1_s1" in step_ids
     assert "rp1_s2" in step_ids
@@ -784,16 +797,15 @@ def test_proactive_workflow_persists_memory_and_supports_resume_from_run_id():
     assert calls["engineer"] == 1
     assert calls["analyst"] == 2
     assert second_exec.get("resume_history")[0].get("resume_from_step_id") == "s2"
-    assert len(second.get("resume_memory_state") or []) == 1
-    assert len(second.get("memory_hits") or []) == 2
-    assert (second.get("planning_memory") or {}).get("resume_memory_state_count") == 1
+    # Recovery uses the saved graph in host state. A worker has only a cursor and
+    # its direct inputs. Stale history must not be re-injected into the response.
+    assert not second.get("resume_memory_state")
+    assert not second.get("memory_hits")
+    assert not (second.get("planning_memory") or {}).get("resume_memory_state_count")
     assert (second.get("run_summary") or {}).get("text") == "完成总结"
-    assert isinstance(seen_resume_context.get("resume_context"), dict)
-    assert len((seen_resume_context.get("resume_context") or {}).get("memory_state") or []) == 1
-    assert len((seen_resume_context.get("resume_context") or {}).get("shared_memory_board") or []) == 1
-    assert "risk_analyst" in ((seen_resume_context.get("resume_context") or {}).get("private_memory_state") or {})
-    assert isinstance((seen_resume_context.get("resume_context") or {}).get("execution_state"), dict)
-    assert isinstance((seen_resume_context.get("resume_context") or {}).get("task_graph"), dict)
+    assert seen_resume_context["resume_context"] == {
+        "run_id": first_run_id, "resume_from_step_id": "s2",
+    }
 
 
 def test_proactive_workflow_omits_memory_fields_when_memory_disabled():

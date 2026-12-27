@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from riskagent_backend.orchestration.workflow_events import (
     build_task_from_event,
     requires_manual_approval,
@@ -28,13 +30,22 @@ class TestBuildTaskFromEvent:
             route_decision={"reason": "risk route"},
         )
         assert task["task_id"] == "evt-1"
-        assert task["session_id"] == "event_system_engineer"
+        assert task["session_id"] == "event_evt-1"
         assert task["source"] == "system_event"
         assert task["payload"]["content"] == "处理告警"
         assert task["payload"]["trigger_event_id"] == "evt-1"
         assert task["payload"]["trigger_reason"] == "risk route"
         assert task["trigger_event_id"] == "evt-1"
         assert task["trigger_evidence"]["event_type"] == "risk_breach_detected"
+
+    def test_system_events_do_not_share_monitor_memory_or_mutate_nested_task(self):
+        event = {"source_agent": "monitor", "payload": {"task": {"payload": {"desk": "EQ"}}}}
+        first = build_task_from_event(event={**event, "event_id": "A"}, route_decision={})
+        second = build_task_from_event(event={**event, "event_id": "B"}, route_decision={})
+        assert first["session_id"] != second["session_id"]
+        assert event["payload"]["task"]["payload"] == {"desk": "EQ"}
+        assert json.loads(json.dumps(first))["payload"]["trigger_event_id"] == "A"
+        assert not build_task_from_event(event=event, route_decision={})["session_id"]
 
     def test_prefers_payload_task_over_defaults(self):
         event = {

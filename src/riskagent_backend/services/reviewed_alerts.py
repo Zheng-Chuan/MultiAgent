@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import date
 
+from .review_authority import Appointment
 from riskagent_backend.services.alert_preflight import (
     HistoricalBook,
     VerifiedApproval,
@@ -25,6 +26,7 @@ class Operator:
     desks: frozenset[str]
     expires: int
     credential: bytes = field(repr=False)
+    appointment: Appointment | None = None
 
 
 def rule_book(record, *, publisher, source, snapshots):

@@ -13,6 +13,7 @@ import logging
 from typing import Any
 
 from riskagent_backend.contracts.task_graph import append_replan_subgraph
+from riskagent_backend.orchestration.ticket_intent import current_operation
 from riskagent_backend.orchestration.workflow_agent_results import (
     ensure_proactive_result,
     extend_orchestrator_context,
@@ -105,7 +106,7 @@ def _ensure_governed_side_effect_step(
             if isinstance(edge, dict) and str(edge.get("to_step_id") or "") == fin_id:
                 src = str(edge.get("from_step_id") or "")
                 if src:
-                    updated_edges.append({"from_step_id": src, "to_step_id": hitl_step_id})
+                    updated_edges.append({**edge, "to_step_id": hitl_step_id})
                     redirected = True
             else:
                 updated_edges.append(edge)
@@ -156,6 +157,9 @@ async def build_orchestrator_context(
         context["memory"] = planning_memory.get("summary", {})
     # Skill 注入: 以结构化 few-shot 形式增强规划能力
     try:
+        # Do not credit an earlier attempt if re-planning fails to load skills.
+        if run_id is not None and skill_usage_tracker is not None:
+            skill_usage_tracker.clear_tracking(run_id)
         skill_injector = SkillInjector(skill_store)
         intent_str: str | None = None
         if isinstance(intent, dict):
@@ -166,14 +170,8 @@ async def build_orchestrator_context(
             skill_enabled=memory_enabled,
         )
         context["skills"] = skill_payload
-        # Skill 使用跟踪: 记录被注入的 skill_id 用于后续置信度更新
-        if run_id is not None:
-            for skill in skill_payload.get("skills", []):
-                skill_id = skill.get("skill_id")
-                if skill_id:
-                    skill_usage_tracker.track_usage(
-                        skill_id, run_id=run_id, phase=phase
-                    )
+        if run_id is not None and skill_usage_tracker is not None:
+            skill_usage_tracker.track_injection(run_id, skill_injector.last_injected_versions)
     except Exception as exc:
         logger.warning("Skill injection failed: %s", exc)
         context["skills"] = {
@@ -230,22 +228,14 @@ async def call_critic_review(
             )
 
 
-def _include_alert_hint(context, task, host):
-    """Only a host service may add this field. Refresh on each new plan."""
+def _include_alert_hint(context, task, host, mandate=None):
+    """Refresh server scope on every plan. Never downgrade a bound operation."""
     context.pop("host_alert", None)
-    pending = getattr(host, "pending_step", None)
-    if callable(pending) and pending(task):
-        context["host_alert"] = "resume"
-        return
-    preview = getattr(host, "planning_hint", None)
-    if callable(preview):
-        try:
-            goal = preview(task)
-        except Exception:
-            logger.warning("Historical event preview unavailable")
-            return
-        if type(goal) is str and goal in ("request", "write"):
-            context["host_alert"] = goal
+    goal = current_operation(host, task)
+    if mandate is not None and mandate.operation != goal:
+        raise RuntimeError("GOVERNED_ALERT_CONTEXT_CHANGED")
+    if goal is not None:
+        context["host_alert"] = goal
 
 
 def _has_alert_step(output):
@@ -313,13 +303,18 @@ def _restore_identity(task, output, host):
 def _matches_alert_plan(context, output):
     if not _has_alert_step(output):
         return False
-    if context["host_alert"] != "resume":
-        return True
-    # Pending holds are advertised only for a fully bound root operation.
-    # A planner may propose a different dependency graph. Never erase it.
+    # A verified ticket only covers the service's own evidence. Reject a
+    # broader proposal intact, including extra reads in either representation.
     graph = output.get("task_graph") or output
     action = next(n for n in graph["nodes"] if n.get("tool_name") == "write_alert")
     key = action.get("step_id")
+    for steps in (graph["nodes"], output.get("plan_steps") or []):
+        operations = [n for n in steps if n.get("kind") != "finalize" or n.get("tool_name")]
+        if steps and (len(operations) != 1 or operations[0].get("step_id") != key
+                      or operations[0].get("kind") != "tool_call"
+                      or operations[0].get("tool_name") != "write_alert"
+                      or operations[0].get("params")):
+            return False
     return not any(
         n.get("parent_id") or n.get("depends_on")
         for n in graph["nodes"] + (output.get("plan_steps") or [])
@@ -333,7 +328,7 @@ def _check_alert_plan(context, output, review):
     # Use the existing one-shot replan. Never manufacture an execution step.
     issues = review.get("issues")
     review.update(ok=False, issues=[
-        "A verified breach requires exactly one governed write_alert step. Preserve explanation and approval order.",
+        "Use only the ticket service for its own evidence. Block if any independent operation is required.",
         *(issues if isinstance(issues, list) else []),
     ])
 
@@ -385,7 +380,7 @@ async def run_planning_stage(
             planning_memory=state.planning_memory,
             run_id=run_id,
         )
-        _include_alert_hint(plan_context, task, alert_host)
+        _include_alert_hint(plan_context, task, alert_host, state.alert_mandate)
         state.orchestrator_result = normalize_orchestrator_result(
             ensure_proactive_result(
                 await orchestrator_agent.orchestrate(
@@ -399,6 +394,8 @@ async def run_planning_stage(
             )
         )
         _restore_identity(task, state.orchestrator_result.output, alert_host)
+        if not plan_context.get("host_alert"):
+            _ensure_governed_side_effect_step(task=task, plan_output=state.orchestrator_result.output)
         await sync_planned_task_graph(
             runtime_task_store=runtime_task_store,
             task_id=task_id,
@@ -442,7 +439,7 @@ async def run_planning_stage(
                 planning_memory=state.planning_memory,
                 run_id=run_id,
             )
-            _include_alert_hint(replan_base, task, alert_host)
+            _include_alert_hint(replan_base, task, alert_host, state.alert_mandate)
             if plan_context.get("host_alert") != replan_base.get("host_alert"):
                 raise RuntimeError("GOVERNED_ALERT_CONTEXT_CHANGED")
             replan_result = normalize_orchestrator_result(
@@ -470,18 +467,25 @@ async def run_planning_stage(
                 _restore_identity(task, replan_result.output, alert_host)
                 if not _matches_alert_plan(replan_base, replan_result.output):
                     raise RuntimeError("GOVERNED_ALERT_STEP_MISSING_OR_AMBIGUOUS")
-                recheck = await call_critic_review(
-                    critic_agent=critic_agent,
-                    task=task,
-                    orchestrator=replan_result.output,
-                )
-                if not recheck.ok or recheck.output.get("ok") is not True:
+            else:
+                _ensure_governed_side_effect_step(task=task, plan_output=replan_result.output)
+            recheck = await call_critic_review(
+                critic_agent=critic_agent,
+                task=task,
+                orchestrator=replan_result.output,
+            )
+            if not recheck.ok or recheck.output.get("ok") is not True:
+                if plan_context.get("host_alert"):
                     raise RuntimeError("GOVERNED_ALERT_REPLAN_REJECTED")
+                raise RuntimeError("REPLAN_REJECTED")
+            if plan_context.get("host_alert"):
                 state.active_task_graph = replan_result.output
             else:
+                # Preserve the replan marker for tracing, never the rejected
+                # operations. Use the reviewed graph with its original edges.
                 state.active_task_graph = append_replan_subgraph(
-                    state.active_task_graph,
-                    replan_result.output,
+                    {},
+                    replan_result.output["task_graph"],
                     reason=build_replan_reason(state.critic_result.output),
                 )
             await sync_planned_task_graph(
@@ -495,11 +499,10 @@ async def run_planning_stage(
                 "reason": build_replan_reason(state.critic_result.output),
                 "orchestrator_plan": replan_result.output,
             }
-            if plan_context.get("host_alert"):
-                replan_details["rejected_plan"] = state.orchestrator_result.output
-                replan_details["rejected_review"] = state.critic_result.output
-                state.orchestrator_result = replan_result
-                state.critic_result = recheck
+            replan_details["rejected_plan"] = state.orchestrator_result.output
+            replan_details["rejected_review"] = state.critic_result.output
+            state.orchestrator_result = replan_result
+            state.critic_result = recheck
             logger.info(
                 "[ProactiveWorkflow] Replan completed with %s nodes",
                 len(state.active_task_graph.get("nodes", [])) if isinstance(state.active_task_graph, dict) else 0,
@@ -510,7 +513,6 @@ async def run_planning_stage(
                 if not state.critic_result.ok or state.critic_result.output.get("ok") is not True:
                     raise RuntimeError("GOVERNED_ALERT_REVIEW_INCOMPLETE")
             else:
-                _ensure_governed_side_effect_step(task=task, plan_output=state.active_task_graph)
                 route_method(task, state.active_task_graph)
             _restore_identity(task, state.active_task_graph, alert_host)
             if plan_context.get("host_alert") and not _matches_alert_plan(plan_context, state.active_task_graph):

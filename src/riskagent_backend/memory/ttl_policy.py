@@ -182,6 +182,10 @@ class TTLPolicyEngine:
         Returns:
             True 表示已过期
         """
+        current_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        deadline = entry.get("expires_at_ms")
+        if deadline is not None and (type(deadline) is not int or current_ms >= deadline):
+            return True
         tier = self.classify(entry)
         if tier in _NON_EXPIRING_TIERS:
             return False
@@ -195,7 +199,6 @@ class TTLPolicyEngine:
             # 无有效时间戳, 无法判断过期, 返回 False
             return False
 
-        current_ms = now_ms if now_ms is not None else int(time.time() * 1000)
         expiry_ms = ts_ms + ttl_seconds * 1000
         return current_ms >= expiry_ms
 

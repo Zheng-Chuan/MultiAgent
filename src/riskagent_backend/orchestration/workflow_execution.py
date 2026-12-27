@@ -49,7 +49,6 @@ async def run_execution_stage(
     run_id = state.run_id
     task_id = state.task_id
     intent_result = state.intent_result
-    critic_result = state.critic_result
     completed_step_records: list[dict[str, Any]] = []
     current_segment_id: str | None = None
 
@@ -151,6 +150,7 @@ async def run_execution_stage(
         executor=executor,
     )
     if runtime_replan is not None:
+        state.orchestrator_result = runtime_replan["orchestrator_result"]
         state.active_task_graph = runtime_replan["task_graph"]
         execution_result = runtime_replan["execution_result"]
         state.replan_details = runtime_replan["replan_details"]
@@ -223,6 +223,7 @@ async def _maybe_runtime_replan(
         task_graph=replan_result.output,
     )
     return {
+        "orchestrator_result": replan_result,
         "task_graph": replan_result.output,
         "execution_result": runtime_execution,
         "replan_details": {

@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from riskagent_backend.orchestration.ticket_intent import AlertMandate
 from riskagent_backend.proactive_agents import ProactiveAgentResult
 
 
@@ -39,6 +40,7 @@ class WorkflowRunState:
     execution_state: dict[str, Any] | None = None
 
     # ---- Step 2: 意图与规划记忆 ----
+    alert_mandate: AlertMandate | None = None
     intent_result: ProactiveAgentResult | None = None
     planning_memory: dict[str, Any] = field(default_factory=lambda: {"hits": [], "summary": {}})
 

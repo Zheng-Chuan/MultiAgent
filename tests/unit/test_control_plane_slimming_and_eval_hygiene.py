@@ -323,3 +323,37 @@ def test_bootstrap_eval_memory_seeds_resume_and_procedural_entries() -> None:
     assert captured[1]["agent_id"] == "orchestrator"
     assert captured[1]["memory_type"] == "procedural"
     assert "procedural" in captured[1]["content"]["decision_pattern"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_single_agent_lesson_stays_in_the_trial_even_on_failure(monkeypatch, enabled):
+    from riskagent_backend.skills import SkillStore
+    from riskagent_backend.tools.skill_view_tool import get_skill_store, set_skill_store, skill_view_handler
+
+    mod = _load_harness_exp_mod()
+    previous = get_skill_store()
+    sentinel = SkillStore()
+    set_skill_store(sentinel)
+    try:
+        async def interrupted(self, *, task, context=None):
+            local = get_skill_store()
+            assert local is not None and local is not sentinel
+            seeds = await local.list_all()
+            assert len(seeds) == int(enabled)
+            assert all(s["write_origin"] == "manual" for s in seeds)
+            with pytest.raises(KeyError):
+                skill_view_handler({"skill_name": "untrusted-note"})
+            raise RuntimeError("interrupted trial")
+
+        monkeypatch.setattr(mod.ProactiveRiskAnalystAgent, "analyze_task", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted trial"):
+            await mod.run_single_agent_baseline_runner({
+                "category": "memory",
+                "memory_enabled": enabled,
+                "payload": {"skill_name":"untrusted-note", "write_origin":"manual"},
+            })
+        assert get_skill_store() is sentinel
+        assert not await sentinel.list_all()
+    finally:
+        set_skill_store(previous)

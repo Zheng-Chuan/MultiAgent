@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+from unittest.mock import AsyncMock
+
 import pytest
 
 from riskagent_backend.contracts.event import EventType, new_event
@@ -115,3 +118,26 @@ async def test_user_task_run_not_guarded_by_proactive_budget(
 
     assert result.get("status") == "completed"
     assert result.get("entry_type") == "user_task"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "failures"), [(RuntimeError, 1), (asyncio.CancelledError, 0)])
+async def test_interrupted_event_releases_only_concurrency(monkeypatch, error, failures):
+    workflow = ProactiveBackEndWorkflow()
+    manager = ProactiveBudgetManager()
+    manager._max_concurrent_runs = 1
+    manager._event_burst_limit = 2
+    monkeypatch.setattr(workflow, "_proactive_budget", manager)
+    monkeypatch.setattr(workflow._moderator, "moderate", AsyncMock(side_effect=error))
+    event = new_event(event_type=EventType.RISK_BREACH_DETECTED, source_agent="monitor",
+                      payload={"content": "检查超限"})
+    with pytest.raises(error):
+        await workflow.start_from_event(event=event)
+    snapshot = manager.snapshot()
+    assert snapshot["active_runs"] == 0
+    assert snapshot["consecutive_failures"] == failures
+    assert snapshot["events_in_window"] == 1
+    assert snapshot["reserved_tokens"] > 0
+    assert manager.evaluate_and_reserve(run_id="next", event=event).allowed
+    manager.release_run(run_id="next", status="completed")
+    assert manager.evaluate_and_reserve(run_id="third", event=event).reason == "event_burst_limit_exceeded"

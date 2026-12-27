@@ -7,6 +7,7 @@ Week4: 可观测与告警闭环
 
 from typing import List, Dict, Any
 from datetime import datetime, timezone
+from decimal import Decimal
 import uuid
 
 
@@ -31,8 +32,10 @@ def evaluate_desk_delta_breach(
     alerts = []
 
     if abs_delta > threshold:
-        breach_amount = abs_delta - threshold
-        severity = _determine_severity(breach_amount, threshold)
+        # Subtraction in binary floats can demote an exact 20% breach.
+        excess = Decimal(str(abs_delta)) - Decimal(str(threshold))
+        severity = _determine_severity(excess, threshold)
+        breach_amount = float(excess)
 
         alert = {
             "alert_id": str(uuid.uuid4()),
@@ -60,7 +63,7 @@ def evaluate_desk_delta_breach(
     return alerts
 
 
-def _determine_severity(breach_amount: float, threshold: float) -> str:
+def _determine_severity(breach_amount: float | Decimal, threshold: float) -> str:
     """
     根据超限金额确定告警级别
 
@@ -71,11 +74,11 @@ def _determine_severity(breach_amount: float, threshold: float) -> str:
     返回:
         告警级别: INFO, WARNING, CRITICAL
     """
-    breach_ratio = breach_amount / threshold
+    breach_ratio = Decimal(str(breach_amount)) / Decimal(str(threshold))
 
     if breach_ratio >= 0.5:  # 超限 50% 以上
         return "CRITICAL"
-    if breach_ratio >= 0.2:  # 超限 20% 以上
+    if breach_ratio >= Decimal("0.2"):  # 超限 20% 以上
         return "WARNING"
     return "INFO"
 

@@ -97,17 +97,23 @@ def filter_cases_by_category(cases: list[Any], category: str) -> list[Any]:
     return [c for c in cases if c.category == category]
 
 
-async def run_workflow_runner(task: dict[str, Any]) -> dict[str, Any]:
+async def run_workflow_runner(task: dict[str, Any], *, order=None) -> dict[str, Any]:
     """
     工作流运行器.
     
     这是评估系统的核心入口,调用实际的 Agent 系统.
     """
     try:
-        await _bootstrap_eval_memory(task)
-        from riskagent_backend.orchestration.proactive_workflow import run_proactive_workflow
-        
-        return await run_proactive_workflow(task=task)
+        from riskagent_backend.orchestration.backend_workflow import submit_user_task
+
+        if order is None:
+            await _bootstrap_eval_memory(task)
+        else:
+            # Only the actual instruction crosses the authenticated boundary.
+            # No case labels, role hints, trial IDs or benchmark context.
+            payload = task.get("payload") or task
+            task = {"payload": {"content": payload.get("content")}}
+        return await submit_user_task(task=task, order=order)
     except Exception as e:
         logger.exception(f"Workflow execution failed: {e}")
         return {"ok": False, "error": str(e)}

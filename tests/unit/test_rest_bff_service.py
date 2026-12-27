@@ -22,7 +22,8 @@ async def test_submit_task_exposes_runtime_and_final_state(monkeypatch: pytest.M
     runtime_store = RuntimeTaskStore()
     release_execution = asyncio.Event()
 
-    async def fake_run_proactive_workflow(*, task):
+    async def fake_run_proactive_workflow(*, task, order):
+        assert order is None
         await release_execution.wait()
         return {
             "status": "completed",
@@ -60,7 +61,7 @@ async def test_submit_task_exposes_runtime_and_final_state(monkeypatch: pytest.M
         lambda: runtime_store,
     )
     monkeypatch.setattr(
-        "riskagent_backend.services.rest_bff_service.run_proactive_workflow",
+        "riskagent_backend.services.rest_bff_service.submit_user_task",
         fake_run_proactive_workflow,
     )
 

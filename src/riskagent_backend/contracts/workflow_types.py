@@ -139,6 +139,7 @@ class WorkflowResult(TypedDict, total=False):
     private_memory_state: dict[str, Any]
     run_summary: dict[str, Any]
     approval_memory: list[Any]
+    skill_learning: dict[str, Any]
     # 事件触发时附加
     trigger: WorkflowTrigger
     # 预算阻断时附加

@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Optional
+from typing import Any
 
+from riskagent_backend.skills.skill_contract import approved_skill
 from riskagent_backend.skills.skill_store import SkillStore
 
 logger = logging.getLogger(__name__)
@@ -93,7 +94,7 @@ async def _fetch_skill(skill_id: str | None, skill_name: str | None) -> dict[str
     if skill_name and isinstance(skill_name, str) and skill_name.strip():
         all_skills = await _skill_store.list_all(status="active")
         for skill in all_skills:
-            if str(skill.get("name") or "") == skill_name.strip():
+            if approved_skill(skill) and str(skill.get("name") or "") == skill_name.strip():
                 return skill
         return None
 
@@ -129,7 +130,7 @@ def skill_view_handler(params: dict[str, Any]) -> dict[str, Any]:
         skill_name if isinstance(skill_name, str) else None,
     ))
 
-    if skill is None:
+    if skill is None or not approved_skill(skill):
         raise KeyError(
             f"Skill not found: skill_id={skill_id!r}, skill_name={skill_name!r}"
         )

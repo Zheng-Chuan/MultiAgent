@@ -19,6 +19,7 @@ if str(_SRC_ROOT) not in sys.path:
 def _make_skill(**kwargs) -> dict:
     """构造测试用 Skill dict."""
     base = {
+        "write_origin": "manual",
         "name": "交易台风险排查",
         "summary": "从持仓查询到限额核对的完整风险排查工作流",
         "tags": ["risk", "trading"],
@@ -676,6 +677,8 @@ async def test_retrieve_skills_uses_rewritten_query():
     captured_query = []
     mock_hits = [{
         "skill_id": "skill_test",
+        "write_origin": "manual",
+        "status": "active",
         "name": "测试",
         "summary": "测试摘要",
         "confidence": 0.9,

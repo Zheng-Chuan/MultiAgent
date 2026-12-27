@@ -19,6 +19,11 @@ async def test_start_from_event_builds_system_event_run_context(
 ) -> None:
     reset_proactive_workflow()
     workflow = ProactiveBackEndWorkflow()
+    # Prior tests may legitimately have exhausted the process-wide burst window.
+    # This test needs one accepted event to inspect its context.
+    from riskagent_backend.governance.proactive_budget import ProactiveBudgetManager
+
+    monkeypatch.setattr(workflow, "_proactive_budget", ProactiveBudgetManager())
     captured: dict[str, object] = {}
 
     async def fake_run_internal(

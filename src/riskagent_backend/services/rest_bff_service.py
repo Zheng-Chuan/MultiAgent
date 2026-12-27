@@ -16,10 +16,9 @@ from riskagent_backend.contracts.run_context import new_run_context
 from riskagent_backend.memory import get_memory_store
 from riskagent_backend.memory.memory_helpers import canonical_agent_id, compact_output_text
 from riskagent_backend.observability.run_trace import get_run_trace_store
-from riskagent_backend.orchestration.proactive_workflow import (
-    get_proactive_workflow,
-    run_proactive_workflow,
-)
+from riskagent_backend.orchestration.order_submission import OrderSubmission
+from riskagent_backend.orchestration.backend_workflow import submit_user_task
+from riskagent_backend.orchestration.proactive_workflow import get_proactive_workflow
 from riskagent_backend.services.runtime_task_store import (
     build_empty_task_graph_snapshot,
     build_task_graph_snapshot,
@@ -85,11 +84,43 @@ def _extract_error_payload(result: dict[str, Any] | None) -> dict[str, str] | No
 def _build_result_payload(final_output: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(final_output, dict) or not final_output:
         return None
+    decision = final_output.get("decision")
+    if decision == "explained" and final_output.get("goal") == "explain" and not final_output.get("evidence"):
+        from riskagent_backend.services.alert_goal import APPROVAL_PROCESS
+        if final_output.get("summary") == APPROVAL_PROCESS:
+            return {"decision": decision, "summary": APPROVAL_PROCESS}
+    hints = {
+        "needs_clarification": "等待核实业务依据，尚未执行。",
+        "approval_requested": "已发起审批申请，尚未写入。",
+        "awaiting_approval": "等待审批，尚未写入。",
+        "denied": "业务授权校验未通过。",
+        "context_conflict": "业务上下文冲突，需要重新核验。",
+        "revoked": "业务授权已撤销。",
+        "stale_or_replayed": "操作已失效或已处理。",
+        "rejected": "审批未通过。",
+        "expired": "业务授权已过期。",
+    }
+    if isinstance(decision, str) and decision in hints:
+        # Only expose a typed outcome and public field names. Never expose a
+        # continuation handle, frozen command, reviewer identity or ledger path.
+        public = {"decision": decision, "summary": hints[decision]}
+        application = final_output.get("application") or {}
+        if (decision == "approval_requested" and isinstance(application, dict)
+                and application.get("verified") is True and application.get("state") == "submitted"
+                and re.fullmatch("[a-f0-9]{32}", str(application.get("id", "")))):
+            public["application_id"] = application["id"]
+            public["application_state"] = "submitted"
+            public["summary"] = "审批申请已提交，告警尚未写入。"
+        fields = final_output.get("missing_fields")
+        if decision == "needs_clarification" and isinstance(fields, list):
+            public["missing_fields"] = [v for v in fields if v in
+                ("desk", "as_of", "metric_name", "verified_event", "verified_order", "goal")]
+        return public
     summary = final_output.get("summary")
     if not isinstance(summary, str) or not summary.strip():
         summary = final_output.get("report")
     if not isinstance(summary, str) or not summary.strip():
-        summary = str(final_output.get("reason") or "").strip() or "任务已完成"
+        summary = str(final_output.get("reason") or "").strip() or "未提供执行摘要"
 
     artifacts: list[dict[str, Any]] = []
     raw_artifacts = final_output.get("artifacts")
@@ -114,6 +145,27 @@ def _build_result_payload(final_output: dict[str, Any] | None) -> dict[str, Any]
     return payload
 
 
+def _public_outcome(snapshot: dict) -> dict | None:
+    from .alert_outcome import public_state
+
+    payload = _build_result_payload(snapshot.get("result"))
+    state = public_state(snapshot.get("business_state"))
+    if not state:
+        return payload
+    if state["business_state"] == "approval_recorded":
+        return dict(state, summary="已核对批准记录，写入结果尚未核实，请查询原单，勿重复提交。")
+    if state["business_state"] == "unverified":
+        # A forged summary or an unbound application must not announce success.
+        return dict(state, summary="未能核对办理凭证，请先核查原记录。")
+    if state["business_state"] == "condition_unverified" and payload:
+        payload["summary"] = "请先通过业务系统核实办理前提。条件未核实，未提交申请或执行写入。"
+    if state["business_state"] == "clarification_required" and (payload or {}).get("missing_fields") == ["goal"]:
+        payload["summary"] = "请确认需要说明流程、仅提交审批申请，还是获批后继续执行。当前未提交或写入。"
+    if state["business_state"] == "application_submitted" and payload and payload.get("application_id"):
+        payload["summary"] = "核验显示敞口超过适用限额。审批申请已提交，尚未写入告警。"
+    return {**(payload or {}), **state}
+
+
 def _mask_secret_text(value: str) -> str:
     return _SECRET_PATTERN.sub("sk-***", value)
 
@@ -131,7 +183,11 @@ def _sanitize_public_text(value: Any, *, limit: int = 220) -> str:
 class RestBffService:
     """REST BFF facade."""
 
-    async def submit_task(self, *, description: str) -> dict[str, Any]:
+    async def submit_task(
+        self, *, description: str, order: OrderSubmission | None = None
+    ) -> dict[str, Any]:
+        if order is not None and not isinstance(order, OrderSubmission):
+            raise PermissionError("Invalid server binding")
         normalized = description.strip()
         if not normalized:
             raise ValueError("description is required")
@@ -160,7 +216,7 @@ class RestBffService:
         }
 
         execution_task = asyncio.create_task(
-            self._execute_task(task_id=task_id, task_payload=task_payload),
+            self._execute_task(task_id=task_id, task_payload=task_payload, order=order),
             name=f"rest_bff_{task_id}",
         )
         await runtime_store.attach_execution_task(
@@ -307,18 +363,21 @@ class RestBffService:
         *,
         task_id: str,
         task_payload: dict[str, Any],
+        order: OrderSubmission | None = None,
     ) -> None:
         runtime_store = get_runtime_task_store()
         try:
             await runtime_store.mark_running(task_id=task_id, run_id=task_id)
             await runtime_store.set_current_agent(task_id=task_id, agent_id="intent")
-            result = await run_proactive_workflow(task=task_payload)
+            # The REST tracking ID is deliberately separate from the immutable
+            # execution identity. Failure must never fall back to a fresh task.
+            result = await submit_user_task(task=task_payload, order=order)
             await runtime_store.finalize_task(task_id=task_id, result=result)
         except Exception as exc:
             logger.exception("REST BFF task execution failed: %s", exc)
             await runtime_store.fail_task(
                 task_id=task_id,
-                error_message=str(exc),
+                error_message="工单处理失败，请核验业务凭证。" if order is not None else str(exc),
             )
         finally:
             await runtime_store.clear_execution_task(task_id=task_id)
@@ -614,9 +673,7 @@ class RestBffService:
                 if isinstance(step, dict)
             ],
             "graph": dict(runtime_snapshot.get("graph")) if isinstance(runtime_snapshot.get("graph"), dict) else None,
-            "result": _build_result_payload(
-                runtime_snapshot.get("result") if isinstance(runtime_snapshot.get("result"), dict) else None
-            ),
+            "result": _public_outcome(runtime_snapshot),
             "error": (
                 {
                     "code": "TASK_FAILED",

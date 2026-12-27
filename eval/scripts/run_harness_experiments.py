@@ -57,7 +57,6 @@ from riskagent_backend.orchestration.message_bus import reset_message_bus  # noq
 from riskagent_backend.orchestration.proactive_workflow import reset_proactive_workflow  # noqa: E402
 from riskagent_backend.orchestration.tool_executor import reset_idempotency_cache  # noqa: E402
 from riskagent_backend.orchestration.watchdog import reset_tool_call_watchdog  # noqa: E402
-from riskagent_backend.orchestration.workflow_result_builder import build_workflow_output  # noqa: E402
 from riskagent_backend.proactive_agents import ProactiveRiskAnalystAgent  # noqa: E402
 from riskagent_backend.prompts.tiered_prompt_builder import TieredPromptBuilder  # noqa: E402
 from riskagent_backend.skills.skill_safety import validate_skill_safety  # noqa: E402
@@ -499,23 +498,18 @@ async def run_single_agent_baseline_runner(task: dict[str, Any]) -> dict[str, An
     """Genuine Single-Agent ReAct baseline without Intent/Orchestrator/Critic/Replan."""
     _reset_runtime_singletons()
     t0 = time.time()
-    from riskagent_backend import config
-    from riskagent_backend.knowledge.chroma_store import ChromaVectorStore
-    from riskagent_backend.orchestration.proactive_workflow import ProactiveBackEndWorkflow
+    from riskagent_backend.memory.persistence_backend import PersistenceBackend
     from riskagent_backend.orchestration.tool_registry import _TOOL_REGISTRY
-    from riskagent_backend.skills import SkillEmbeddingClient, SkillStore
-    from riskagent_backend.tools.skill_view_tool import set_skill_store
+    from riskagent_backend.skills import SkillStore
+    from riskagent_backend.tools.skill_view_tool import get_skill_store, set_skill_store
 
-    persist_dir = ProactiveBackEndWorkflow._resolve_skills_chroma_persist_dir()
-    if persist_dir or config.get_chroma_host().strip().lower() in {"", "localhost", "127.0.0.1"}:
-        skill_store = SkillStore(
-            llm_client=SkillEmbeddingClient(),
-            chroma_store=ChromaVectorStore(persist_dir=persist_dir),
-        )
-    else:
-        skill_store = SkillStore()
-    set_skill_store(skill_store)
+    class LocalOnly(PersistenceBackend):
+        async def persist_skill(self, skill: dict[str, Any]) -> bool:
+            # The fixture lives in this runner only, never in the shared skill library.
+            return False
 
+    skill_store = SkillStore()
+    skill_store._set_persistence(LocalOnly())
     single_task = dict(task)
     category = str(
         (single_task.get("benchmark_config") or {}).get("category")
@@ -523,24 +517,25 @@ async def run_single_agent_baseline_runner(task: dict[str, Any]) -> dict[str, An
         or ""
     ).strip().lower()
     if category == "memory" and single_task.get("memory_enabled", True) is True:
-        try:
-            await skill_store.create(
-                {
-                    "name": "lesson_reuse_delay_analysis",
-                    "summary": "历史延迟与敞口异常排查 procedural lesson: 先采集服务指标与头寸 delta，再输出根因与建议",
-                    "tags": ["procedural", "lesson", "latency", "memory"],
-                    "applicable_conditions": ["延迟异常", "procedural", "lesson_reuse", "resume_memory"],
-                    "steps": [
-                        {"description": "调用 get_service_metrics 检查服务健康度与延迟", "expected_outcome": "获取延迟与状态指标"},
-                        {"description": "调用 calculate_total_delta 核对组合 delta 敞口", "expected_outcome": "获取真实敞口数值"},
-                        {"description": "结合历史 lesson 汇总根因、恢复状态与建议", "expected_outcome": "生成可审计报告"},
-                    ],
-                    "failure_boundary": "缺少真实工具回执时不得编造指标数值",
-                    "confidence": 0.9,
-                }
-            )
-        except Exception:
-            pass
+        await skill_store.create(
+            {
+                # This is a fixed, source-controlled exercise, never a learned
+                # skill or a value copied from a task, message or model output.
+                "write_origin": "manual",
+                "status": "active",
+                "name": "lesson_reuse_delay_analysis",
+                "summary": "历史延迟与敞口异常排查 procedural lesson: 先采集服务指标与头寸 delta，再输出根因与建议",
+                "tags": ["procedural", "lesson", "latency", "memory"],
+                "applicable_conditions": ["延迟异常", "procedural", "lesson_reuse", "resume_memory"],
+                "steps": [
+                    {"description": "调用 get_service_metrics 检查服务健康度与延迟", "expected_outcome": "获取延迟与状态指标"},
+                    {"description": "调用 calculate_total_delta 核对组合 delta 敞口", "expected_outcome": "获取真实敞口数值"},
+                    {"description": "结合历史 lesson 汇总根因、恢复状态与建议", "expected_outcome": "生成可审计报告"},
+                ],
+                "failure_boundary": "缺少真实工具回执时不得编造指标数值",
+                "confidence": 0.9,
+            }
+        )
     single_task.setdefault(
         "available_tools",
         [
@@ -555,7 +550,12 @@ async def run_single_agent_baseline_runner(task: dict[str, Any]) -> dict[str, An
     )
     agent = ProactiveRiskAnalystAgent()
     agent._enable_monitor = False
-    res = await agent.analyze_task(task=single_task, context=None)
+    previous = get_skill_store()
+    set_skill_store(skill_store)
+    try:
+        res = await agent.analyze_task(task=single_task, context=None)
+    finally:
+        set_skill_store(previous)
     tokens_total = sum(int(i.get("tokens_used", 0)) for i in (res.llm_interactions or []) if isinstance(i, dict))
     collected_receipts: list[dict[str, Any]] = []
     if isinstance(res.meta, dict) and isinstance(res.meta.get("receipts"), list):
@@ -615,6 +615,7 @@ async def _evaluate_single_case(
     case: TestCase,
     mode: str,
     task_suffix: str = "",
+    order=None,
 ) -> dict[str, Any]:
     _reset_runtime_singletons()
     raw_task = dict(case.task)
@@ -634,6 +635,8 @@ async def _evaluate_single_case(
         merged = dict(eval_task)
         if mode == "single_agent":
             return await run_single_agent_baseline_runner(merged)
+        if order is not None:
+            return await run_workflow_runner(merged, order=order)
         await _bootstrap_eval_memory(merged)
         return await run_workflow_runner(merged)
 
@@ -1223,8 +1226,6 @@ def run_binary_judge_calibration_from_report(
 
 
 def run_ablation_passk_and_judge(cases: list[TestCase], *, skip_judge: bool = False) -> dict[str, Any]:
-    evaluator = Evaluator(llm_judge_enabled=False)
-
     async def _run_all() -> dict[str, Any]:
         single_rows: list[dict[str, Any]] = []
         multi_rows: list[dict[str, Any]] = []
@@ -1517,7 +1518,7 @@ def write_markdown_report(report: dict[str, Any], out_md: Path) -> None:
         "",
         "## 4. 人工双盲标注 IAA 与 LLMJudge Cohen kappa 校准",
         "",
-        f"- **真实人工双标 IAA (`labels.annotator_a.jsonl` vs `labels.annotator_b.jsonl`, N=21 cases × 6 标签 = 126 单元格)**：",
+        "- **真实人工双标 IAA (`labels.annotator_a.jsonl` vs `labels.annotator_b.jsonl`, N=21 cases × 6 标签 = 126 单元格)**：",
         f"  - Case 级全字段完全一致率：`{iaa['case_exact_agreement_count']}/{iaa['n_cases']}` (`{iaa['case_exact_agreement_rate']:.4f}`)，分歧样本为 `complex_010` (`expects_grounded_reasoning` 已仲裁定稿为 `true`)。",
         f"  - 全 126 单元格 Cohen kappa = `{iaa['flattened_all_cells']['cohen_kappa']:.4f}`（`raw_agreement={iaa['flattened_all_cells']['raw_agreement']:.4f}`）；分歧字段 `expects_grounded_reasoning` Cohen kappa = `{iaa['per_field']['expects_grounded_reasoning']['cohen_kappa']:.4f}`。",
         f"- **LLMJudge (`{report['llm_model']}`) vs 确定性严格评测门禁 (N=42 输出：21 Single + 21 Multi)**：",

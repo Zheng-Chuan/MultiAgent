@@ -1,7 +1,6 @@
 import json
 import sys
 from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -412,6 +411,10 @@ async def test_memory_store_semantic_search_returns_real_hits():
     mock_pipeline.ltrim = mock_ltrim
     mock_pipeline.expire = mock_expire
     mock_pipeline.execute = AsyncMock(return_value=[True, True, True])
+    async def mock_lrange(key, start, end):
+        return _store_data.get(key, [])[start:end+1]
+
+    mock_redis.lrange = mock_lrange
     mock_redis.pipeline = MagicMock(return_value=mock_pipeline)
     mock_redis.ping = AsyncMock(return_value=True)
 
@@ -484,7 +487,7 @@ async def test_memory_store_build_resume_payload_uses_run_context_and_memory_sta
     store = MemoryStore()
     store._redis = mock_redis
 
-    payload = await store.build_resume_payload(run_id="run_demo_2")
+    payload = await store.build_resume_payload(run_id="run_demo_2", include_history=True)
     assert payload is not None
     assert payload.get("resume_from_step_id") == "s2"
     assert (payload.get("task_graph") or {}).get("schema_version") == "task_graph.v1"

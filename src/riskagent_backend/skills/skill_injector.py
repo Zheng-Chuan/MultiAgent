@@ -24,6 +24,7 @@ from riskagent_backend.prompts.agent_prompts.utility_prompts import (
     QUERY_REWRITE_PROMPT_TEMPLATE,
     QUERY_REWRITE_SYSTEM_PROMPT,
 )
+from riskagent_backend.skills.skill_contract import approved_skill, skill_version
 from riskagent_backend.skills.skill_governor import SkillGovernor
 from riskagent_backend.skills.skill_store import SkillStore
 
@@ -83,6 +84,7 @@ class SkillInjector:
         self._governor = governor
         self._llm_client = llm_client
         self._last_injected_skill_ids: list[str] = []
+        self.last_injected_versions: dict[str, str] = {}
         # RFC-005 需求五: query 改写 LRU 缓存
         self._rewrite_cache = _QueryRewriteLRUCache(
             maxsize=config.get_skill_query_rewrite_cache_size()
@@ -115,6 +117,7 @@ class SkillInjector:
                           Orchestrator 在 ReAct 循环中通过 skill_view 工具按需获取完整内容.
                           False 时注入完整 Skill (向后兼容).
         """
+        self.last_injected_versions = {}
         if not skill_enabled:
             self._last_injected_skill_ids = []
             return {
@@ -156,6 +159,8 @@ class SkillInjector:
                 "injection_summary": f"Skill search error: {exc}",
             }
 
+        # Automatic records may contain task text from earlier sessions.
+        hits = [skill for skill in hits if approved_skill(skill)]
         if len(hits) < self._max_skills:
             hits = await self._supplement_with_keyword_fallback(
                 query=query,
@@ -172,6 +177,9 @@ class SkillInjector:
                 logger.warning("Skill governance failed: %s", exc)
         count = len(skills)
         self._last_injected_skill_ids = [str(s.get("skill_id", "")) for s in skills if s.get("skill_id")]
+        self.last_injected_versions = {
+            s["skill_id"]: skill_version(s) for s in hits if s.get("skill_id") in self._last_injected_skill_ids
+        }
         return {
             "skill_enabled": True,
             "skills": skills,
@@ -203,7 +211,7 @@ class SkillInjector:
         ranked: list[tuple[float, dict[str, Any]]] = []
         for candidate in candidates:
             skill_id = str(candidate.get("skill_id") or "")
-            if not skill_id or skill_id in existing_ids:
+            if not approved_skill(candidate) or not skill_id or skill_id in existing_ids:
                 continue
             if float(candidate.get("confidence", 0.0)) < self._min_confidence:
                 continue

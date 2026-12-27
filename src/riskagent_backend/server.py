@@ -367,7 +367,20 @@ async def create_task_endpoint(request: Request) -> Response:
         )
 
     service = get_rest_bff_service()
-    created = await service.submit_task(description=description)
+    # An authentication middleware may attach the *object* to the ASGI scope.
+    # A bearer token alone is not a business identity. Never parse order metadata
+    # from headers, query parameters, or JSON into this capability.
+    if "riskagent.order" in request.scope:
+        from riskagent_backend.orchestration.order_submission import OrderSubmission
+
+        order = request.scope["riskagent.order"]
+        if not isinstance(order, OrderSubmission):
+            return _unauthorized_response()
+        if set(payload) != {"description"}:
+            return JSONResponse({"error": {"code": "UNTRUSTED_SCOPE"}}, status_code=400)
+        created = await service.submit_task(description=description, order=order)
+    else:
+        created = await service.submit_task(description=description)
     return JSONResponse(created, status_code=202)
 
 

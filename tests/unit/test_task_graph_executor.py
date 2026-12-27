@@ -182,7 +182,7 @@ def test_task_graph_executor_records_parallel_timeline_for_delegate_branches():
     assert s2["started_at_ms"] <= s1["finished_at_ms"]
 
 
-def test_task_graph_executor_degrades_unknown_delegate_targets():
+def test_task_graph_executor_rejects_unknown_delegate_targets():
     async def _fake_analyst(*, task, context=None):
         del task, context
         return ProactiveAgentResult(
@@ -224,14 +224,13 @@ def test_task_graph_executor_degrades_unknown_delegate_targets():
         )
     )
 
-    assert result.get("status") == "completed"
-    # memory_agent 和 analysis_agent 不再静默回退到 risk_analyst, 而是降级为 finalize
-    trace = ((result.get("task_graph_execution") or {}).get("trace") or [])
-    delegate_steps = [item for item in trace if item.get("kind") == "delegate"]
-    assert [item.get("target_agent") for item in delegate_steps] == ["memory_agent", "analysis_agent"]
-    node_outputs = (result.get("task_graph_execution") or {}).get("node_outputs") or {}
-    for step_id in ("s1", "s2"):
-        assert node_outputs.get(step_id, {}).get("degraded") is True
+    assert result["status"] == "failed"
+    trace = result["task_graph_execution"]["trace"]
+    assert [item["target_agent"] for item in trace] == ["memory_agent", "analysis_agent"]
+    assert all(item["status"] == "failed" and item["error"] == "unregistered_delegate" for item in trace)
+    assert not result["task_graph_execution"]["node_outputs"]
+    assert not result["delegate_results"]
+    assert result["final_output"]["task_graph_completed"] is False
 
 
 def test_task_graph_executor_runs_tool_call_via_tool_executor_and_emits_receipt():
@@ -766,3 +765,50 @@ def test_task_graph_executor_supports_ask_human_resume_flow():
     assert second.get("status") == "completed"
     assert second_exec.get("resume_history")[0].get("resume_from_step_id") == "s1"
     assert "确认提高阈值到 95" in (second.get("final_output") or {}).get("summary", "")
+
+
+def test_invalid_conditions_block_before_any_sibling_dispatch():
+    from riskagent_backend.contracts.task_graph import validate_task_graph
+
+    starts = []
+
+    async def started(**kwargs):
+        starts.append(kwargs)
+
+    runner = TaskGraphExecutor(delegate_handlers={}, on_node_started=started)
+    for condition in ({"op": "gt", "path": "task.risk", "value": 100},
+                      {"path": "task.risk"}, {"op": "equals"}, "gt:task.risk:100", 1):
+        for target in ("node", "edge"):
+            graph = dict(
+                nodes=[dict(kind="analyze", step_id="a", reason="read"),
+                       dict(kind="finalize", step_id="b", reason="finish")],
+                edges=[dict(from_step_id="a", to_step_id="b")],
+            )
+            section = graph["nodes"][1] if target == "node" else graph["edges"][0]
+            section["condition"] = condition
+            ok, errors = validate_task_graph(graph)
+            assert not ok and "bad_task_graph_condition" in errors
+            result = asyncio.run(runner.execute(task={"risk": 5}, task_graph=graph))
+            assert result["status"] == "blocked"
+            assert result["final_output"]["decision"] == "invalid_condition"
+    assert not starts
+
+
+def test_missing_fact_is_not_a_negative_and_false_gate_survives_replan():
+    from riskagent_backend.contracts.task_graph import append_replan_subgraph
+
+    runner = TaskGraphExecutor(delegate_handlers={})
+    for condition in ("not_equals:risk:100", "falsy:risk", {"op": "falsy", "path": "risk"}):
+        assert not runner._evaluate_condition(
+            condition=condition, context={}, parent_step_id=None, node_statuses={},
+        )
+        assert runner._evaluate_condition(
+            condition=condition, context={"risk": 0}, parent_step_id=None, node_statuses={},
+        )
+    graph = append_replan_subgraph({}, {
+        "nodes": [dict(kind="analyze", step_id="a", reason="read"),
+                  dict(kind="finalize", step_id="b", reason="finish")],
+        "edges": [dict(from_step_id="a", to_step_id="b", condition=False)],
+    }, reason="revision")
+    edge, = [e for e in graph["edges"] if e["to_step_id"] == "rp1_b"]
+    assert edge["condition"] is False

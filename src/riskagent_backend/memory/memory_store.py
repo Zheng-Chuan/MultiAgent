@@ -11,6 +11,7 @@ import json
 import logging
 import time
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,11 +29,9 @@ from riskagent_backend.memory.memory_helpers import (
     build_planning_query,
     canonical_agent_id,
     dedupe_memory_hits,
-    estimate_memory_cross_talk,
     estimate_role_drift,
     extract_few_shot_examples,
     summarize_hits,
-    summarize_private_memory,
     summarize_shared_board,
     to_shared_board_row,
 )
@@ -41,7 +40,7 @@ from riskagent_backend.memory.persistence_backend import PersistenceBackend
 from riskagent_backend.memory.redis_backend import RedisBackend
 from riskagent_backend.memory.semantic_indexer import SemanticIndexer
 from riskagent_backend.utils.background_tasks import spawn_background_task
-from riskagent_backend.memory.ttl_policy import TTLTier, TTLPolicyEngine
+from riskagent_backend.memory.ttl_policy import TTL_SECONDS, TTLPolicyEngine
 
 
 @dataclass
@@ -70,7 +69,7 @@ class MemoryStore(MemoryWriteOperationsMixin):
 
         self._config = config
         self._backend = RedisBackend(config.redis_url)
-        self._semantic = SemanticIndexer()
+        self._semantic = SemanticIndexer(capacity=config.max_list_len)
         self._persistence: PersistenceBackend | None = None
         self._ttl_engine = TTLPolicyEngine()
 
@@ -147,7 +146,7 @@ class MemoryStore(MemoryWriteOperationsMixin):
         entry: dict[str, Any],
         *,
         agent_id: str | None = None,
-        scope: str = "shared",
+        scope: str | None = None,
         ttl: int | None = None,
     ) -> dict[str, Any]:
         """
@@ -165,50 +164,30 @@ class MemoryStore(MemoryWriteOperationsMixin):
         await self._ensure_connected()
 
         # 归一化条目
-        nd = normalize_memory_entry(entry)
+        # A caller may narrow a shared row, but cannot implicitly republish a private row.
+        declared = entry.get("scope", "shared")
+        scope = declared if scope is None else scope
+        if declared not in ("shared", "private") or scope not in ("shared", "private"):
+            raise ValueError("unknown memory scope")
+        if declared == "private" and scope != declared:
+            raise ValueError("private memory cannot be promoted")
+        if scope == "private" and (
+            not agent_id or (declared == "private" and entry.get("agent_id", agent_id) != agent_id)
+        ):
+            raise ValueError("private scope requires matching agent_id")
+        if ttl is not None and (type(ttl) is not int or ttl < 1):
+            raise ValueError("invalid memory duration")
+        nd = normalize_memory_entry(deepcopy(entry))
         nd["scope"] = scope
         if agent_id:
             nd["agent_id"] = agent_id
 
-        # 确定存储 key
-        if scope == "private":
-            if not agent_id:
-                raise ValueError("private scope requires agent_id")
-            key = f"agent:{agent_id}:memory"
-        else:
-            key = "shared:memory"
-
         # 使用 TTL 策略引擎分级设置 TTL
         ttl_tier = self._ttl_engine.classify(nd)
         nd["ttl_tier"] = ttl_tier.value
-        ttl_seconds = self._ttl_engine.get_ttl_seconds(nd)
-        effective_ttl = ttl if ttl is not None else (ttl_seconds if ttl_seconds is not None else self._config.default_ttl)
-
-        # 存储到 Redis List (或本地内存降级)
-        entry_json = json.dumps(nd, ensure_ascii=False)
-        conn = await self._ensure_connected()
-        if conn is None or self._use_local_fallback:
-            arr = self._fallback_lists.setdefault(key, [])
-            arr.insert(0, entry_json)
-            if len(arr) > self._config.max_list_len:
-                del arr[self._config.max_list_len :]
-        else:
-            try:
-                await self._backend.append_to_list(
-                    key, entry_json, max_len=self._config.max_list_len, ttl=effective_ttl,
-                )
-            except Exception as exc:
-                if not self._is_redis_conn_error(exc):
-                    raise
-                self._activate_local_fallback(exc)
-                arr = self._fallback_lists.setdefault(key, [])
-                arr.insert(0, entry_json)
-                if len(arr) > self._config.max_list_len:
-                    del arr[self._config.max_list_len :]
-
-        # 异步索引到长期语义记忆
-        if scope == "shared":
-            await self._semantic.index_entry(nd)
+        if ttl is not None:
+            nd["expires_at_ms"] = nd["ts_ms"] + ttl * 1000
+        await self._cache_entry(nd)
 
         # 异步落盘到 MySQL (fire-and-forget, 不阻塞主流程)
         # 只有 long_term 和 permanent 级别的记忆需要落盘
@@ -220,6 +199,32 @@ class MemoryStore(MemoryWriteOperationsMixin):
             )
 
         return nd
+
+    async def _cache_entry(self, row: dict[str, Any]) -> None:
+        """Use one bounded cache path for incoming and restored records."""
+        shared = row["scope"] == "shared"
+        key = "shared:memory" if shared else f"agent:{row['agent_id']}:memory"
+        encoded = json.dumps(row, ensure_ascii=False)
+        conn = await self._ensure_connected()
+        if conn is not None and not self._use_local_fallback:
+            try:
+                # List expiry must never shorten the deadline of other sessions.
+                await self._backend.append_to_list(
+                    key, encoded, max_len=self._config.max_list_len, ttl=self._list_ttl(),
+                )
+            except Exception as exc:
+                if not self._is_redis_conn_error(exc):
+                    raise
+                self._activate_local_fallback(exc)
+        if conn is None or self._use_local_fallback:
+            rows = self._fallback_lists.setdefault(key, [])
+            rows.insert(0, encoded)
+            del rows[self._config.max_list_len:]
+        if shared:
+            await self._semantic.index_entry(row)
+
+    def _list_ttl(self) -> int:
+        return max(self._config.default_ttl, max(t for t in TTL_SECONDS.values() if t))
 
     async def list_recent(
         self,
@@ -248,6 +253,13 @@ class MemoryStore(MemoryWriteOperationsMixin):
         """
         conn = await self._ensure_connected()
 
+        if scope not in ("private", "shared"):
+            raise ValueError("unknown memory scope")
+        if limit <= 0:
+            return []
+        # Filter within the bounded retained list before taking the caller's limit.
+        # Other sessions cannot consume this session's relevance window.
+        scan = self._config.max_list_len
         # 确定查询 key
         if scope == "private":
             key = f"agent:{agent_id}:memory"
@@ -256,15 +268,15 @@ class MemoryStore(MemoryWriteOperationsMixin):
 
         # 获取列表
         if conn is None or self._use_local_fallback:
-            entries_json = list(self._fallback_lists.get(key, []))[: limit * 2]
+            entries_json = list(self._fallback_lists.get(key, []))[:scan]
         else:
             try:
-                entries_json = await self._backend.list_from_key(key, limit=limit * 2)
+                entries_json = await self._backend.list_from_key(key, limit=scan)
             except Exception as exc:
                 if not self._is_redis_conn_error(exc):
                     raise
                 self._activate_local_fallback(exc)
-                entries_json = list(self._fallback_lists.get(key, []))[: limit * 2]
+                entries_json = list(self._fallback_lists.get(key, []))[:scan]
 
         # 解析并过滤
         results: list[dict[str, Any]] = []
@@ -274,6 +286,10 @@ class MemoryStore(MemoryWriteOperationsMixin):
             except json.JSONDecodeError:
                 continue
 
+            if not isinstance(parsed, dict) or parsed.get("scope") != scope:
+                continue
+            if self._ttl_engine.is_expired(parsed):
+                continue
             if scope == "private" and parsed.get("agent_id") != agent_id:
                 continue
             if session_id is not None and parsed.get("session_id") != session_id:
@@ -305,37 +321,34 @@ class MemoryStore(MemoryWriteOperationsMixin):
             content = task.get("content") or ""
         session_id = task.get("session_id") if isinstance(task.get("session_id"), str) else None
         run_id = task.get("run_id") if isinstance(task.get("run_id"), str) else None
-        private_memory_enabled = task.get("private_memory_enabled", True) is not False
-        intent_type = None
-        if isinstance(intent, dict):
-            intent_type = intent.get("primary_intent_type")
-
-        shared_board = await self.get_shared_memory_board(
-            session_id=session_id, run_id=run_id, limit=max(limit * 2, 6),
+        intent_type = intent.get("primary_intent_type") if isinstance(intent, dict) else None
+        # Missing scope is never a wildcard for model-bound retrieval. The
+        # index ranks live records only; it cannot authorize a forgotten copy.
+        scoped = (
+            session_id and session_id.strip() == session_id
+            and ("run_id" not in task or (run_id and run_id.strip() == run_id))
+            and task.get("memory_enabled") is not False and limit > 0
         )
-        private_memory_state: dict[str, list[dict[str, Any]]] = {}
-        if private_memory_enabled:
-            private_memory_state = await self.get_private_memory_state(
-                session_id=session_id, run_id=run_id,
-                agent_ids=_DEFAULT_PRIVATE_AGENT_IDS, limit=3,
+        recent = []
+        if scoped:
+            recent = await self.list_recent(
+                agent_id="orchestrator", scope="shared", session_id=session_id,
+                run_id=run_id, limit=self._config.max_list_len,
             )
-
-        semantic_reserve = 1 if limit <= 2 else 2
-        recent_limit = max(1, limit - semantic_reserve)
-        recent_hits = await self.list_recent(
-            agent_id="orchestrator", scope="shared", session_id=session_id,
-            kinds=["plan", "final", "analysis", "intent_disambiguation", "approval"],
-            memory_types=["episodic", "procedural"], limit=recent_limit,
-        )
-        semantic_hits = await self.search_semantic(
+        # Historical workflow artifacts are audit records. A failed draft or
+        # approval cannot become advice by matching a similar keyword.
+        eligible = [
+            row for row in recent
+            if row.get("kind") in {"plan", "final", "analysis", "lesson", "example", "few_shot", "procedure"}
+            and row.get("source") not in {"orchestrator_plan", "critic_final_review", "task_graph_execution"}
+            and type(row.get("ts_ms")) is int and row["ts_ms"] > 0
+        ]
+        semantic_hits = await self._semantic.search(
             build_planning_query(content=content, intent_type=intent_type),
-            agent_id="orchestrator",
-            limit=max(1, limit - min(len(recent_hits), recent_limit)),
-        )
-        candidate_hits = dedupe_memory_hits(
-            recent_hits + semantic_hits,
-            limit=max(limit * 2, 6),
-        )
+            enabled=self._config.enable_semantic_memory, candidates=eligible,
+            agent_id="orchestrator", limit=max(limit, 0), session_id=session_id, run_id=run_id,
+        ) if eligible else []
+        candidate_hits = dedupe_memory_hits(eligible + semantic_hits, limit=len(eligible))
         annotated_hits = annotate_memory_hits_for_planning(
             hits=candidate_hits,
             content=content,
@@ -345,6 +358,7 @@ class MemoryStore(MemoryWriteOperationsMixin):
         hits = [hit for hit in annotated_hits if hit.get("used_for_planning")][:limit]
         # 移除 best_effort_fallback：relevance gate 是硬门禁，不通过则不注入
 
+        shared_board = [row for hit in hits if (row := to_shared_board_row(hit)) is not None]
         summary = summarize_hits(hits)
         summary["candidate_hit_count"] = len(candidate_hits)
         summary["used_hit_count"] = len(hits)
@@ -366,21 +380,20 @@ class MemoryStore(MemoryWriteOperationsMixin):
             ],
         }
         summary["shared_board"] = summarize_shared_board(shared_board)
-        summary["private_memory"] = summarize_private_memory(private_memory_state)
+        # The planner has no need to read any role-private notebook.
+        summary["private_memory"] = {}
         summary["few_shot_examples"] = extract_few_shot_examples(hits)
         summary["few_shot_example_count"] = len(summary["few_shot_examples"])
         summary["role_drift_rate"] = estimate_role_drift(
-            shared_board=shared_board, private_memory_state=private_memory_state,
+            shared_board=shared_board, private_memory_state={},
         )
-        summary["memory_cross_talk_rate"] = estimate_memory_cross_talk(
-            private_memory_state=private_memory_state,
-        )
+        summary["memory_cross_talk_rate"] = None  # no private sample collected
         return {
             "hits": hits,
             "candidate_hits": annotated_hits,
             "summary": summary,
             "shared_board": shared_board,
-            "private_memory_state": private_memory_state,
+            "private_memory_state": {},
         }
 
     async def build_resume_payload(
@@ -388,8 +401,9 @@ class MemoryStore(MemoryWriteOperationsMixin):
         *,
         run_id: str,
         resume_from_step_id: str | None = None,
+        include_history: bool = False,
     ) -> dict[str, Any] | None:
-        """根据 run_id 构造 resume payload."""
+        """Execution needs only the checkpoint. History is for explicit audit reads."""
         context = await self.get_run_context(run_id)
         if not isinstance(context, dict):
             return None
@@ -398,13 +412,6 @@ class MemoryStore(MemoryWriteOperationsMixin):
         execution_state = data.get("task_graph_execution")
         if not isinstance(task_graph, dict) or not isinstance(execution_state, dict):
             return None
-        memory_state = await self.list_recent(
-            agent_id="orchestrator", scope="shared", run_id=run_id, limit=50,
-        )
-        shared_memory_board = await self.get_shared_memory_board(run_id=run_id, limit=30)
-        private_memory_state = await self.get_private_memory_state(
-            run_id=run_id, agent_ids=_DEFAULT_PRIVATE_AGENT_IDS, limit=10,
-        )
         return {
             "run_id": run_id,
             "task_graph": task_graph,
@@ -414,10 +421,16 @@ class MemoryStore(MemoryWriteOperationsMixin):
                 or execution_state.get("blocked_step_id")
                 or execution_state.get("failed_step_id")
             ),
-            "memory_state": memory_state,
-            "shared_memory_board": shared_memory_board,
-            "private_memory_state": private_memory_state,
-            "run_summary": await self.get_run_summary(run_id),
+            "memory_state": await self.list_recent(
+                agent_id="orchestrator", scope="shared", run_id=run_id, limit=50,
+            ) if include_history else [],
+            "shared_memory_board": await self.get_shared_memory_board(
+                run_id=run_id, limit=30,
+            ) if include_history else [],
+            "private_memory_state": await self.get_private_memory_state(
+                run_id=run_id, agent_ids=_DEFAULT_PRIVATE_AGENT_IDS, limit=10,
+            ) if include_history else {},
+            "run_summary": await self.get_run_summary(run_id) if include_history else {},
             "approval_decision": {},
         }
 
@@ -527,11 +540,21 @@ class MemoryStore(MemoryWriteOperationsMixin):
         query: str,
         *,
         agent_id: str | None = None,
+        session_id: str | None = None,
+        run_id: str | None = None,
         limit: int = 10,
     ) -> list[dict[str, Any]]:
         """语义搜索长期记忆."""
+        if not self._config.enable_semantic_memory or limit <= 0:
+            return []
+        # A local index can outlive eviction or Redis replacement.
+        live = await self.list_recent(
+            agent_id=agent_id or "orchestrator", scope="shared", session_id=session_id,
+            run_id=run_id, limit=self._config.max_list_len,
+        )
         return await self._semantic.search(
-            query, enabled=self._config.enable_semantic_memory, agent_id=agent_id, limit=limit,
+            query, candidates=live, agent_id=agent_id,
+            session_id=session_id, run_id=run_id, limit=limit,
         )
 
     async def get_private_memory_state(
@@ -628,11 +651,13 @@ class MemoryStore(MemoryWriteOperationsMixin):
         Returns:
             清理的条目数量
         """
-        await self._ensure_connected()
-        r = await self._backend.ensure_connected()
+        r = await self._ensure_connected()
+        if self._use_local_fallback:
+            r = None
         current_ms = now_ms if now_ms is not None else int(time.time() * 1000)
         cleaned = 0
 
+        self._semantic.remove_expired(now_ms=current_ms)
         # 收集所有需要扫描的 Redis List keys
         scan_keys: list[str] = ["shared:memory"]
         for aid in _DEFAULT_PRIVATE_AGENT_IDS:
@@ -641,20 +666,26 @@ class MemoryStore(MemoryWriteOperationsMixin):
                 scan_keys.append(f"agent:{cid}:memory")
 
         for key in scan_keys:
-            entries_json = await self._backend.list_from_key(key, limit=self._config.max_list_len)
+            entries_json = (
+                list(self._fallback_lists.get(key, ())) if r is None
+                else await self._backend.list_from_key(key, limit=self._config.max_list_len)
+            )
             expired_jsons: list[str] = []
             for entry_json in entries_json:
                 try:
                     parsed = json.loads(entry_json)
                 except json.JSONDecodeError:
                     continue
-                if self._ttl_engine.is_expired(parsed, now_ms=current_ms):
+                if isinstance(parsed, dict) and self._ttl_engine.is_expired(parsed, now_ms=current_ms):
                     expired_jsons.append(entry_json)
 
             # 从 Redis list 中删除过期条目
             for entry_json in expired_jsons:
-                await r.lrem(key, 1, entry_json)
-                cleaned += 1
+                if r is None:
+                    self._fallback_lists[key].remove(entry_json)
+                    cleaned += 1
+                else:
+                    cleaned += await r.lrem(key, 1, entry_json)
 
         return cleaned
 
@@ -675,22 +706,18 @@ class MemoryStore(MemoryWriteOperationsMixin):
         if not entries:
             return 0
 
+        restored = 0
         for entry in entries:
-            entry_json = json.dumps(entry, ensure_ascii=False)
-            agent_id = str(entry.get("agent_id") or "shared")
-            scope = str(entry.get("scope") or "shared")
-            if scope == "private":
-                key = f"agent:{agent_id}:memory"
-            else:
-                key = "shared:memory"
-            await self._backend.append_to_list(
-                key, entry_json, max_len=self._config.max_list_len, ttl=self._config.default_ttl,
-            )
-            # 重建语义索引
-            if scope == "shared":
-                await self._semantic.index_entry(entry)
-
-        return len(entries)
+            if (
+                entry.get("run_id") != run_id
+                or entry.get("scope") not in ("private", "shared")
+                or (entry["scope"] == "private" and not entry.get("agent_id"))
+                or self._ttl_engine.is_expired(entry)
+            ):
+                continue
+            await self._cache_entry(entry)
+            restored += 1
+        return restored
 
     # ==================== 生命周期 ====================
 

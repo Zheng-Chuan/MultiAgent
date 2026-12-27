@@ -23,7 +23,7 @@ from riskagent_backend.config import get_skill_hybrid_vector_weight
 from riskagent_backend.memory.persistence_backend import PersistenceBackend
 from riskagent_backend.memory.semantic_indexer import SemanticIndexer
 from riskagent_backend.skills.skill_contract import (
-    new_skill_id,
+    skill_version,
     validate_skill,
 )
 from riskagent_backend.skills.skill_safety import assert_skill_safe
@@ -440,7 +440,12 @@ class SkillStore:
     # ==================== 置信度更新 ====================
 
     async def update_confidence(
-        self, skill_id: str, success: bool, *, delta: float = 0.05
+        self,
+        skill_id: str,
+        success: bool,
+        *,
+        delta: float = 0.05,
+        expected_version: str | None = None,
     ) -> dict[str, Any]:
         """更新 Skill 置信度.
 
@@ -453,6 +458,10 @@ class SkillStore:
         existing = self._store.get(skill_id)
         if existing is None:
             raise KeyError(f"Skill not found: {skill_id}")
+
+        # No await between checking identity and replacing the in-process record.
+        if expected_version is not None and skill_version(existing) != expected_version:
+            raise ValueError("Skill changed before feedback")
 
         current_confidence = float(existing.get("confidence", 0.5))
         current_usage = int(existing.get("usage_count", 0))

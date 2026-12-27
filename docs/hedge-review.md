@@ -1,0 +1,232 @@
+# 对冲后的超限复核
+
+交易员说已经对冲，风险系统仍然超限。分析师要分别回答三件事。原来的收盘报告需要更正吗？现在能看到的最新一期风险是多少？下一步该向谁核对什么？
+
+## 收盘和后续观察分开看
+
+假设同一账簿 15:00 的净 Delta 为 +560，限额 500，后续观察为 +490。以下是两种互斥的合成历史。
+
+| 证据 | 收盘处理 | 后续跟进 |
+|---|---|---|
+| 14:28 成交，15:06 才入账，15:20 上游正式更正原报告 | 保留初报，另记更正版 | 检查入账延迟 |
+| 15:04 成交 | 原收盘超限仍成立 | 核实处置效果 |
+
+如果只有成交、没有上游更正版，先保留初报待查。不能把交易员口述的数值再加到风险清单上。若最新观察是 15:02，第二种历史中这份观察早于成交，无法证明该笔对冲奏效。即便清单包含该笔对冲，也要区分它的有符号 Delta 变化与其他持仓的变化。
+
+## 服务端接入
+
+使用 [review_hedge](../src/riskagent_backend/orchestration/hedge_review.py) 独立处理已认证的只读核查工单。调用方绑定两个服务回调。模型可提出待核问题，不能提供工单、授予权限、回填事实或执行销警。
+
+- `resolve()` 每次向认证及工单服务核实身份、唯一分派、权限版本和有效期。无权或歧义时返回 `None`。有权时返回 `HedgeAssignment`，包含原 `WorkOrder`、案件编号、交易台、账簿、标的、币种、收盘截止、观察时点、发布者、初报编号、权限版本和过期时间。过期时间使用 Unix 秒。交易日使用工单约定时区的收盘日期。
+- `read()` 使用同一授权范围绑定的 RiskData `HedgeSource`，按指定读者和发布版本读取一份核查结果。原件由可信服务发布，禁止把聊天内容或外部 JSON 直接包装成该回调。原始事件排序、有效性、敞口计算及变动分解由 RiskData 完成。
+
+```python
+from riskagent_backend.orchestration.hedge_review import review_hedge
+
+review = review_hedge(resolve=load_current_assignment, read=bound_hedge_source)
+```
+
+核查入口先认证，再取证。交付前重读全部事实并复核授权。初报未超限、权限变更、来源失效、证据矛盾或版本中途变化时返回 `blocked`，不返回事实。该过程依赖可信宿主并且没有跨服务原子性保证。
+
+## 拆单成交及作废
+
+授权服务指定核查对象。单笔成交沿用 `HedgeAssignment.order_id=None` 和 `risk.hedge.v1`。拆单核查要求分派中的 `order_id` 与 `risk.hedge.v2` 返回的 `split.order_id` 完全相同。工单和交易委托分别标识跟踪事项和被核查的交易指令。相同工单下换一笔委托，跟踪号随之改变。中途改派、缺少委托号或尝试切换版本都会阻止交付。
+
+示例中收盘净 Delta 为 +560，限额为 500，其他持仓保持不变。收盘后两笔成交使风险降到 +490。第二笔随后被作废，RiskData 根据有效成交算出预期值 +530。旧报告仍显示 +490，此时 `current` 为空，不能沿用旧的限额内结论。等到独立报告与有效成交完全相符，才建议升级这次超限。作废只针对已确认的那笔成交。
+
+| RiskData 核对状态 | 编排器的跟进建议 |
+|---|---|
+| `no_events`、`missing_fill`、`sequence_gap`、`report_ahead` | `request_events`，追查缺失的事件。撤销先到时，原成交仍待核 |
+| `stale_report`、`no_report` | `request_snapshot`，等候覆盖最新事件的报告 |
+| `mismatch` | `reconcile_snapshot`，核对持仓明细和报告的差异 |
+| `matched` | `check_residual`，检查正式报告中的剩余敞口 |
+
+只有 `matched` 可引用当前正式报告。其他拆单状态均为 `current_status=unknown`、`current_action=await_reconciliation`，暂停风险判断。只按 `follow_up` 指明的缺口补证。例如报告领先时应补交易回报，重复索取相同报告无法查清风险。核查入口不接收原始事件，不自行计数成交或重算敞口，没有自动唤醒、交易作废和销警权限。
+
+## 读懂输出
+
+- `status=reviewed` 表示这次证据核查完成。`closed=False`、`receipts=[]`，不会修改预警、提额、审批或下单。
+- `close_action` 指定保留初报、继续调查或另记正式更正。保留或更正的报告是否超限见 `fact.close.breached`。
+- `current_action` 只针对独立的后续截面。单笔缺报告则请求补充，拆单未对账则待核。确认超限则建议升级，限额内则记录此次观察。不能据此证明风险已恢复或已批准。单笔核查的 `fact.bridge` 记录该截面是否纳入相关持仓及各项有符号变化，无法比较时为空。
+- `follow_up` 指定仍需核实的事项。下表列出单笔核查的建议，故障责任和市场原因仍需单独核实。
+
+| 事实标签 | 跟进事项 |
+|---|---|
+| `unverified` | 向交易台索取成交编号和确认依据 |
+| `missing_booking` | 向中台核对账簿和入账记录。截至观察时点还没看见，不能断言从未入账 |
+| `late_booking` | 查明收盘前或截止时成交、截止后才入账的原因 |
+| `late_arrival` | 截止前或截止时已入账，记录晚于初报可见，核查数据传递延迟 |
+| `snapshot_omission` | 初报发布时已有入账证据，核对风险清单为何未覆盖 |
+| `post_cutoff` | 截止后成交，保留收盘结论并核实后续处置 |
+| `already_included` | 初报已含相关持仓，核查剩余敞口，避免重复抵消 |
+
+重复交接可按服务范围内的 `tracking_id` 归并同一工单步骤和案件。`version_id` 随观察时点或证据版本改变。两者都没有授权能力。该入口不新建队列、不写跟踪表，持久化由已有工单系统负责。
+
+在本仓运行 `PYTHONPATH=src:. python -m pytest -o addopts= -q tests/unit/test_hedge_review.py` 可复核合成输入和授权切换，不使用模型与生产系统。
+
+## 分析师离开后如何等到下一份报告
+
+[HedgeDesk](../src/riskagent_backend/orchestration/hedge_wait.py) 仅用于已分派的拆单核查。上面的 `review_hedge` 仍是只读判断。宿主显式启用持久办理后，才会登记等待记录和本地复核待办。不会交易、销警、代替审批人决策或修改限额。
+
+### 接入约定
+
+由认证宿主构造 `HedgeDesk(db, session_id, resolve, authority_fence, feed)`。`session_id` 属于当前已认证用户或后台工作进程。宿主负责核实会话归属。`resolve()` 每次返回真实分派及其当前授权代次，失效时返回空。`WorkOrder.owner` 是稳定的业务队列归属方，`subject` 是办理人。浏览器会话号、提问和记忆都不作为工单身份。单次办理中，观察时刻和授权有效期必须由宿主固定，改变后请重新取得授权快照。
+
+- `authority_fence` 应接入可信工单服务的撤权写锁。`feed` 对应 RiskData 的 `HedgeFeed`，绑定读者、发布者和工单。目录、发布库和本地工作库各用独立 SQLite 文件，按该顺序取得短时写锁。所有相关写方需遵循同一约定。等待、模型处理和网络请求期间不持锁。
+- `start(deadline=...)` 从可信服务接收整数 Unix 秒截止时间。已有工单不会被重复登记或延长。新会话 / 进程启动时先 `recover()`，由重新认证的唯一分派定位已有任务。它没有创建权。按当前分派生成的跟踪号同时绑定业务工单、步骤与交易委托。
+- `await desk.wait(tracking_id, changed=signal)` 首先补查待办。宿主在发布提交后设置该工单的 `asyncio.Event`。通知只负责唤醒，不带授权或指令。没有通知时默认每 30 秒补查一次，并在截止时间复核。也可直接 `wake(tracking_id)`。异步等待不跨进程保存，重启时宿主重新安排等待。没有后台常驻服务。
+- `reader_grant(tracking_id)` 只针对当前已复核的版本返回受限授权。问答服务用自己的读取身份取原件，并在每次答复重新绑定。换人、失效、新版本尚未核查、派发待对账或委托不符时，不得借旧会话披露结果。
+
+### 恢复原则
+
+| 持久状态 | 可以确认的事实 | 恢复行为 |
+|---|---|---|
+| `waiting` | 已保存工单范围摘要、证据引用、观察时点、待补项和截止时间。没有正式待办 | 新证据到达后执行原有只读核查。若到期仍缺证，只转人工复核 |
+| `settling` | 同一事务内提交派发记录及唯一的本地收件箱待办，尚未读回回执 | 只查账。收件箱暂时没有对应项则保留未决，禁止换号重发。记录冲突则停止 |
+| `delivered` | 已按跟踪号、命令号、证据版本、动作与回执核对实际待办 | 重复唤醒返回同一份回执。它证明本次待办交付，不能据此声称风险解除 |
+
+`blocked` 是对当前调用的拒绝，不覆盖原有工单，也不能推断先前操作未执行。撤权后权限代次变化，原工单不能凭旧授权续办。先提交后撤权的待办保留，须由获准人员核查。
+
+一次核查止于一份确认报告或一次超时转交。后续独立风险事件使用新的受信任务或步骤。生产跨服务恰好一次交付、服务启动时的批量调度和外部审批系统均不在本地事务保证内。复现见 `tests/unit/test_hedge_wait.py` 及 RiskEval 的 `examples/joint/wake_contract.py`。
+
+## 数字相同的超限怎样追查
+
+`inquire_hedge` 只接受当前仍超限的已分派工单。它复用 `review_hedge` 的收盘核验和最新观察。宿主绑定的 `resolve`、`read` 和独立补证发布者由服务端提供，用户问题只用于检查范围和排列材料。示例使用装有五仓依赖的宿主，分解释器联调见 RiskEval 的 `examples/joint/inquiry_contract.py`。
+
+```python
+from functools import partial
+from inquiry import EvidenceSource, assess
+from riskagent_agenticrag.tools.inquiry import EvidenceSession
+from riskknowledgegraph_graphrag.inquiry import investigate
+from riskagent_backend.orchestration.hedge_inquiry import inquire_hedge
+
+investigation = inquire_hedge(
+    resolve=resolve_assignment, read=operations_ledger,
+    open_session=partial(EvidenceSession,
+                         read=EvidenceSource(reader_ledger, audit_publisher),
+                         publisher=audit_publisher),
+    investigate=investigate, assess=assess, question=question, budget=3,
+)
+```
+
+- 两个读者各自使用获授权的身份，核对同一台账版本和观察时点。默认按已知事实和固定顺序查询。若为当前请求启用模型，宿主可传入 `partial(investigate, agent=approved_client)`，只在可选方向多于一个时使用。外发问句须符合数据授权范围。
+- 最多查询成交、委托、持仓三个不同主题。每次补证都重新核对分派和主单，交付时比对查询顺序、原件、缺失项和程序复算结果。`version_id` 标识主单观察。补证可独立换版，复核时必须另存 `report.cards` 的版本与摘要，不能只按主单号复用旧解释。
+- `investigated` 表示只读调查已执行。`report.stop` 为 `budget` 时还有未查材料，为 `missing` 时已查完但仍缺证，为 `complete` 时四个假设均可判定。三者都不触发审批、待办写入或销警。`blocked` 不带工单材料，`not_applicable` 表示当前没有已核实的持续超限。
+
+一笔原委托 150、累计成交 150 且无作废的工单，仍可能超出 59.50。先看原仓加完整委托能否回到限额内，再查偏差，避免把委托规模问题归到执行环节。
+
+## 更正发布后，旧回答还能用吗？
+
+以 R8 为例。风险报告和成交流水没有变化，但审核通过的持仓明细更正了旧输入下的估值。原先支持“重估加重超限”的材料失效，现在应引用“其他持仓数量变化”。同日其他交易台的工单仍按各自已核准的材料回答。
+
+在宿主绑定的受控纠错目录中，把回答缓存当作一个独立读取方。用 RiskData 的 `CorrectionView` 按文档增量更新，确保只接受已审核、原始证据仍有效的修订。缓存只保存单行确认事实与确定性中文解释，发布序号、内容摘要和读取主体由投影绑定。缓存不保存授权，不接收任意回复或工具指令。
+
+```python
+from functools import partial
+from riskagent_backend.orchestration.knowledge_delivery import (
+    build_cache, deliver_correction, read_cache,
+)
+
+# 索引工作进程处理当前读者有权读取的发布事件。
+cache_view.sync(build_cache)
+
+# 请求进程使用服务端预先绑定的授权、登记簿和四个只读函数。
+result = deliver_correction(
+    resolve=resolve_assignment,
+    current=read_current_review,
+    readers={
+        "vector": read_vector_for_actor,
+        "graph": read_graph_for_actor,
+        "wiki": read_wiki_for_actor,
+        "cache": partial(read_cache, cache_view),
+    },
+)
+```
+
+`resolve_assignment()` 获取当前 `HedgeAssignment`。`read_current_review()` 必须按这一分派从 RiskData 读取最新有效修订，将分派的观察时点作为 `as_of` 传给 `corrections.current`，验证审核、适用期、证据来源及对应的风险截面。不得由聊天请求直接传入登记结果。每个只读函数都接收同一版本记录的独立副本，实际检查相应存储后返回该版本记录及其 `kind`。绑定函数属于可信宿主代码。
+
+1. 先校验读者、工单、业务日、交易台、账簿、标的和币种，再进入四个读取方。每次读取前复核权限和授权代次。
+2. 四份结果都要与已审核原件的版本、内容摘要、行和证据摘要完全相同。换版、缺项、旧缓存、撤回、越权、额外指令或中途修改参数时，只返回 `blocked` 和只读标记。回滚重新发布旧内容时必须使用新版本，不能沿用旧缓存。
+3. 交付前再查一次最新发布和当前分派。`delivered` 返回带 `[correction]` 引用的确定性说明与对应 `pin`。它只能说明此次核准的超限原因，没有销警、执行或派发权限。
+
+四路可以分别更新。任一路尚未追上时暂停该回答，因此可能短时不可用。这里保证的是读取时的一致性检查，不提供跨库原子写入，也不能追回已经交给客户端的旧回复。验证见 `tests/unit/test_knowledge_delivery.py`。
+
+<a id="read-by-purpose"></a>
+## 已经复核过的结论，什么时候要重新查证？
+
+交易台只想看更正后的原因，已获准且版本一致的缓存足以回答。分析师需要复核推理链时，还要拿到原行位置、关系方向和 Wiki 引用。两者都须确认这条结论对应的风险报告仍是该工单在观察时点的有效报告。
+
+宿主对 `investigate` 步骤调用 `deliver_assigned`。它从可信工单服务读取 `CorrectionRequest(document, purpose)`。用途是工单约定的交付物，聊天文字和模型建议不能选择读者、索引或权限。服务端根据用途决定查询顺序。
+
+| 工单用途 | 实际读取顺序 | 结论之外需核实的内容 |
+|---|---|---|
+| `summary` 查看结论 | 缓存 | 已核准的单行事实及其固定回答 |
+| `evidence` 定位原件 | 向量 | 原行位置、证据摘要和归因 |
+| `relationship` 确认关系 | 图谱 | 关系方向、两端实体和原行位置 |
+| `explanation` 查看解释 | Wiki → 图谱 | 有引用的摘要与对应的有向关系 |
+| `investigation` 复核归因 | 向量 → 图谱 → Wiki | 以上三类证据 |
+| `audit` 核对全部副本 | 向量 → 图谱 → Wiki → 缓存 | 三类证据与缓存回答一致 |
+
+```python
+from functools import partial
+from corrections import ready
+from riskagent_backend.orchestration.knowledge_delivery import deliver_assigned
+
+result = deliver_assigned(
+    resolve=resolve_assignment,
+    request_for=lookup_authenticated_request,
+    ready=partial(ready, registry),
+    pipeline="r32-v1",
+    readers={
+        "cache": partial(read_cache, cache_view),
+        "vector": read_vector_evidence_for_actor,
+        "graph": read_graph_evidence_for_actor,
+        "wiki": read_wiki_evidence_for_actor,
+    },
+)
+```
+
+- 读者和处理版本由宿主在请求期间固定。向量、关系和页面分别绑定 `read_vector_evidence`、`read_graph_evidence`、`read_wiki_evidence`。宿主按分派传递身份、观察时间、台账发布方、工单号、模拟标记、初报、截止时间和交易委托号。RiskData 的 `ready` 同时校验原件、权限、报告截面和四路发布记录。旧的 `current` 缺少这些检查，不能替用。
+- 读第一路前和每次读取后都核对发布记录，每次读取前及交付前重查分派和工单用途。发现撤权、改派、换版、证据缺失或冲突即停止，返回 `blocked` 和只读标志，不回退到其他来源。所需数据源失联时同样停止。未选中的服务不参与在线读取，它的发布记录仍须通过。
+- `delivered` 仅代表交付了只读核查结果。宿主可从 `sources` 查看本次工单要求的来源，从 `evidence` 取得已验证的必要证据。不会改变风险状态或触发交易、审批、销警。调用方只可向获准读者展示结果。
+- 测试时服务端可设置 `require_all=True`，按审计顺序核实四路，但只交付原用途所需材料。对照时单独统计实际调用次数，不能把返回的来源列表长度当作调用次数。发布记录不保证每个外部服务此刻在线，跨系统也没有原子事务保证。
+
+<a id="intent-and-notices"></a>
+
+## 从提问到复核待办
+
+[ReviewDesk](../src/riskagent_backend/orchestration/review_request.py) 提供服务端 Python 入口。每次请求都由认证会话解析原工单。会话中的文字、模型返回的字段以及历史记录不能替换工单或指定接收人。
+
+| 使用者的要求 | 可交付的结果 | 能写入什么 |
+|---|---|---|
+| 解释原因或定位依据 | 采用上一节的解释或原文路径，校验交付物 | 无 |
+| 问流程、表意不清、要求销警 | 分别给出流程说明、追问或拒绝 | 无 |
+| 提醒复核人 | 在问答入口只返回 `confirmation_required`，明确尚未通知 | 无 |
+| 在独立入口确认复核请求 | 核实资格及原始提问，入箱后按回执读回 | 当前工单、本次更正版本的一条本地待办 |
+| 换会话追查之前的通知 | 重新鉴权，只读已有回执 | 无 |
+
+### 服务端绑定
+
+宿主通过 `resolve(request_id)` 读取正在生效的 `ReviewAccess(grant, document, allowed)`。须在可信会话下解析真实请求映射、权限版本和工单。`allowed` 是宿主按权限提供的冻结集合，可包含 `explanation`、`evidence`、`notify`。问答时建议器只拿到问题文本。宿主负责确认它可以交给所选客户端。
+
+```python
+from functools import partial
+from riskagent_backend.orchestration.review_request import ReviewDesk
+
+desk = ReviewDesk(
+    request_id=request_id, resolve=resolve, source=hedge_source,
+    matches=question_matches, ready=partial(ready, registry),
+    pipeline=pipeline, readers=readers,
+)
+answer = desk.ask(question, propose=partial(propose, agent=client))
+```
+
+`question_matches` 由 AgenticRAG 的 `tools.hedge` 提供，`propose` 来自 MixedRAG 的 `review_intent`。`ready`、`readers` 与上节一致。若服务隔离，可绑定具有相同入参和返回结构的适配器。模型选错用途可能让人收到不合适的回答，不能据此调用提交入口。
+
+### 确认、入箱与恢复
+
+1. 由独立的可信入口核对当前工单、接收人、原始提问和发布版本。明确确认后，按 RiskData 的 `ReviewInbox.authorize` 约定绑定上述内容和授权到期时间。宿主不得将此入口作为问答工具。
+2. 调用 `desk.submit_confirmed(question, inbox=inbox, publication_fence=partial(publication_fence, source_db))`。先锁定权限目录，再锁定发布库，锁内只做本地读回和提交。目录与发布库使用不同文件。任一方撤权、换版、提问改写或工单关闭都会使旧确认失效。
+3. `queued` 表示待办已写入本地复核收件箱且读回一致。它不证明有人读过消息或已经复核。响应丢失时保留 `unconfirmed`，新会话调用 `desk.recover(question, inbox=inbox)`，不靠重新提交判断是否成功。`blocked` 表示当前请求无权继续或依据不可用，历史回执仍由账本保留。
+
+详情见[宿主测试](../tests/unit/test_review_request.py)。原有只读入口保持兼容。

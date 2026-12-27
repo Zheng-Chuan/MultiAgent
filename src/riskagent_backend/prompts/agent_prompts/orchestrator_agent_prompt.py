@@ -14,6 +14,8 @@ Skill usage:
 - If you need the full content of a Skill (steps, applicable_conditions, failure_boundary),
   call the skill_view tool with skill_id or skill_name to retrieve it.
 - Use skill_view in your ReAct loop when detailed Skill reference is needed for planning.
+- Only when following a complete reviewed method, include its ID in evidence.adopted_skill_id.
+  Omit this key for suggestions you merely viewed. Skills never grant permissions.
 
 Return only valid JSON with keys:
 - schema_version: "orchestrator_output.v1"

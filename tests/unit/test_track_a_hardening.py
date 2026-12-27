@@ -358,7 +358,7 @@ async def test_dual_model_routing_and_empty_content_fallback(
     assert captured_payloads[3]["enable_thinking"] is False
 
 
-def test_node_executor_remaps_drifted_delegate_names() -> None:
+def test_node_executor_only_maps_explicit_aliases_or_registered_role_names() -> None:
     from riskagent_backend.orchestration.node_executors import NodeExecutor
 
     async def _dummy(**kwargs):
@@ -370,16 +370,16 @@ def test_node_executor_remaps_drifted_delegate_names() -> None:
             "risk_analyst": _dummy,
         }
     )
-    assert executor._resolve_delegate_handler_key("Portfolio Data Agent") == "risk_analyst"
-    assert executor._resolve_delegate_handler_key("Calculation Agent") == "risk_analyst"
-    assert executor._resolve_delegate_handler_key("position_query_agent") == "risk_analyst"
-    assert executor._resolve_delegate_handler_key("safety_policy_enforcer") == "risk_analyst"
-    assert executor._resolve_delegate_handler_key("infra_health_monitor") == "system_engineer"
-    assert executor._resolve_delegate_handler_key("diagnostic_agent") == "system_engineer"
-    assert executor._resolve_delegate_handler_key("totally_unknown_role") == "totally_unknown_role"
-
-    strict_executor = NodeExecutor(delegate_handlers={"custom_worker": _dummy})
-    assert strict_executor._resolve_delegate_handler_key("Portfolio Data Agent") == "Portfolio Data Agent"
+    for name in (
+        "Portfolio Data Agent", "Calculation Agent", "position_query_agent",
+        "safety_policy_enforcer", "infra_health_monitor", "diagnostic_agent",
+        "totally_unknown_role",
+    ):
+        assert executor._resolve_delegate_handler_key(name) not in executor._delegate_handlers
+    assert executor._resolve_delegate_handler_key("engineer_agent") == "system_engineer"
+    assert executor._resolve_delegate_handler_key("Risk Analyst") == "risk_analyst"
+    custom = NodeExecutor(delegate_handlers={"Portfolio Data Agent": _dummy})
+    assert custom._resolve_delegate_handler_key("Portfolio Data Agent") == "Portfolio Data Agent"
 
 
 def test_task_graph_fallback_final_output_preserves_receipt_outputs() -> None:

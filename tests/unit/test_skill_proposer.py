@@ -161,30 +161,21 @@ async def test_ok_false_with_high_confidence_still_skips():
 
 
 @pytest.mark.asyncio
-async def test_confidence_defaults_when_missing():
-    """critic_final 没有 confidence 字段时, ok=True 默认 0.9, ok=False 默认 0.4."""
+@pytest.mark.parametrize("confidence", [None, False, True, float("nan"), -1, 1.1, "0.95"])
+async def test_requires_explicit_valid_confidence(confidence):
     from riskagent_backend.skills import SkillProposer, SkillStore
 
     store = SkillStore()
-    proposer = SkillProposer(store, confidence_threshold=0.85)
-
-    # ok=True, 无 confidence -> 默认 0.9 -> 应该创建
-    result = await proposer.propose(
-        run_id="run-004",
-        task=_make_task(),
-        critic_final={"ok": True, "risk_level": "LOW", "issues": []},
-        orchestrator_output=_make_orchestrator_output(),
-    )
-    assert result["action"] == "created"
-
-    # ok=False, 无 confidence -> 默认 0.4 -> 应该跳过
-    result2 = await proposer.propose(
-        run_id="run-005",
-        task=_make_task(),
-        critic_final={"ok": False, "risk_level": "HIGH", "issues": [{"code": "err"}]},
-        orchestrator_output=_make_orchestrator_output(),
-    )
-    assert result2["action"] == "skipped"
+    for ok in (True, False):
+        review = {"ok": ok, "issues": []}
+        if confidence is not None:
+            review["confidence"] = confidence
+        result = await SkillProposer(store).propose(
+            run_id="unverified", task=_make_task(), critic_final=review,
+            orchestrator_output=_make_orchestrator_output(),
+        )
+        assert result["action"] == "skipped"
+    assert await store.list_all() == []
 
 
 # ==================== 3. 语义去重创建 ====================

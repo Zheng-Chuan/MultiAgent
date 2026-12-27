@@ -35,11 +35,14 @@ def build_task_from_event(
     base_task = raw_task if isinstance(raw_task, dict) else {}
     task = cast(WorkflowTask, dict(base_task))
     task.setdefault("task_id", str(payload.get("task_id") or event.get("event_id") or "event_task"))
-    task.setdefault("session_id", str(payload.get("session_id") or f"event_{event.get('source_agent') or 'system'}"))
+    # The monitor emits events for many desks. It is not a session identity.
+    event_id = str(event.get("event_id") or "").strip()
+    task["session_id"] = str(task.get("session_id") or payload.get("session_id") or
+                             (f"event_{event_id}" if event_id else ""))
     task.setdefault("source", "system_event")
-    task.setdefault("payload", {})
-    if not isinstance(task.get("payload"), dict):
-        task["payload"] = {}
+    # Copy before attaching the original payload, otherwise payload.task points back to itself.
+    nested = base_task.get("payload")
+    task["payload"] = dict(nested) if isinstance(nested, dict) else {}
     content = (
         payload.get("content")
         or payload.get("summary")

@@ -290,18 +290,25 @@ def _check_reports(grant, fact):
         raise ValueError("conflicting current evidence")
 
 
-def _triage(grant, fact):
-    _check_scope(grant, fact)
-    _check_reports(grant, fact)
+def _tracking_id(grant):
     order = grant.order
-    current_action = _CURRENT[fact["current_status"]]
+    split = grant.order_id is not None
     identity = [
-        fact["schema"],
+        "risk.hedge.v2" if split else "risk.hedge.v1",
         order.owner,
         order.task_id,
         order.step_id,
         grant.case_id,
     ]
+    if split:
+        identity.append(grant.order_id)
+    return fingerprint(identity)
+
+
+def _triage(grant, fact):
+    _check_scope(grant, fact)
+    _check_reports(grant, fact)
+    current_action = _CURRENT[fact["current_status"]]
     if grant.order_id is None:
         follow_up = _single_follow_up(grant, fact)
     else:
@@ -310,8 +317,7 @@ def _triage(grant, fact):
         # A report may already be available, ahead of our execution receipts.
         if fact["current_status"] == "unknown":
             current_action = "await_reconciliation"
-        identity.append(grant.order_id)
-    tracking_id = fingerprint(identity)
+    tracking_id = _tracking_id(grant)
     return dict(
         status="reviewed",
         fact=fact,

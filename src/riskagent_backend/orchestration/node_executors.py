@@ -402,6 +402,13 @@ class NodeExecutor:
             return {"status": "failed", "error": f"missing_target_agent_for_tool:{tool_name}", "failure_classification": "validation"}
         command_id = str(node.get("command_id") or new_command_id())
         run_id = task.get("run_id") if isinstance(task.get("run_id"), str) and task.get("run_id") else None
+        # A ticket can have many attempts. Bind read evidence to this workflow
+        # without changing the existing idempotency scope of write commands.
+        context = task.get("run_context")
+        if meta.capability == "read_only" and isinstance(context, dict):
+            current = context.get("run_id")
+            if isinstance(current, str) and current:
+                run_id = current
         if not run_id:
             run_id = task.get("task_id") if isinstance(task.get("task_id"), str) and task.get("task_id") else new_run_id("task_graph")
         timeout_ms = node.get("timeout_ms") if isinstance(node.get("timeout_ms"), int) and node.get("timeout_ms") > 0 else meta.default_timeout_ms

@@ -70,33 +70,18 @@ async def setup_run_and_load_resume(
         resume_request=resume_request,
     )
     if resume_request:
-        normalized_resume_request = dict(resume_request)
-        normalized_resume_request["memory_state"] = (
-            list(normalized_resume_request.get("memory_state"))
-            if isinstance(normalized_resume_request.get("memory_state"), list)
-            else []
+        # Never import old notes into a new request, even if the caller supplied
+        # an inline checkpoint. The graph and completed outputs stay executor-only.
+        decision = resume_request.get("approval_decision")
+        resume_request = dict(
+            resume_request, memory_state=[], shared_memory_board=[],
+            private_memory_state={}, run_summary={},
+            approval_decision=dict(decision) if isinstance(decision, dict) else {},
         )
-        normalized_resume_request["shared_memory_board"] = (
-            list(normalized_resume_request.get("shared_memory_board"))
-            if isinstance(normalized_resume_request.get("shared_memory_board"), list)
-            else []
-        )
-        normalized_resume_request["private_memory_state"] = (
-            dict(normalized_resume_request.get("private_memory_state"))
-            if isinstance(normalized_resume_request.get("private_memory_state"), dict)
-            else {}
-        )
-        normalized_resume_request["run_summary"] = (
-            dict(normalized_resume_request.get("run_summary"))
-            if isinstance(normalized_resume_request.get("run_summary"), dict)
-            else {}
-        )
-        normalized_resume_request["approval_decision"] = (
-            dict(normalized_resume_request.get("approval_decision"))
-            if isinstance(normalized_resume_request.get("approval_decision"), dict)
-            else {}
-        )
-        resume_request = normalized_resume_request
+    state.task = apply_resume_context(
+        task=task,
+        resume_request=resume_request,
+    )
     resume_validation = validate_resume_request_completeness(
         resume_request=resume_request,
     )
@@ -111,10 +96,6 @@ async def setup_run_and_load_resume(
             resume_request=resume_request,
             resume_validation=resume_validation,
         )
-    state.task = apply_resume_context(
-        task=task,
-        resume_request=resume_request,
-    )
     state.resume_request = resume_request
     return None
 

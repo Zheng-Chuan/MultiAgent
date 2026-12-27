@@ -140,7 +140,7 @@ async def run_finalization_stage(
     learning = {"status": "ineligible"}
     try:
         if can_learn and not state.is_resume and result.get("status") == "completed":
-            steps = observed_method(active, execution_result, run_id=task.get("run_id") or task_id)
+            steps = observed_method(active, execution_result, run_id=run_id)
             if steps:
                 learning = {"status": "pending_review", "candidate": {"steps": steps}}
                 evidence = active.get("evidence") or {}

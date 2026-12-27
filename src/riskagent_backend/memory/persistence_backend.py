@@ -57,6 +57,10 @@ def _build_memory_row(entry: dict[str, Any]) -> dict[str, Any]:
     kind = str(entry.get("kind") or "unknown")
     memory_type = str(entry.get("memory_type") or "episodic")
     ttl_tier = "long_term" if kind in _CRITICAL_KINDS or memory_type in _LONG_TERM_TYPES else "short_term"
+    # Preserve a caller-shortened deadline across restore without a schema change.
+    trace = entry.get("trace_ref")
+    if "expires_at_ms" in entry:
+        trace = dict(trace or {}, memory_expires_at_ms=entry["expires_at_ms"])
     return {
         "entry_id": str(entry.get("entry_id") or ""),
         "ts_ms": int(entry.get("ts_ms") or 0),
@@ -68,7 +72,7 @@ def _build_memory_row(entry: dict[str, Any]) -> dict[str, Any]:
         "source": str(entry.get("source") or ""),
         "confidence": float(entry.get("confidence") or 0.0),
         "created_by": str(entry.get("created_by") or ""),
-        "trace_ref": _serialize_json(entry.get("trace_ref")),
+        "trace_ref": _serialize_json(trace),
         "tags": _serialize_json(entry.get("tags")),
         "session_id": entry.get("session_id"),
         "run_id": entry.get("run_id"),
@@ -78,6 +82,11 @@ def _build_memory_row(entry: dict[str, Any]) -> dict[str, Any]:
 
 def _parse_memory_row(row: dict[str, Any]) -> dict[str, Any]:
     """将 memory_store 表行映射回 MemoryEntry dict."""
+    trace = _deserialize_json(row.get("trace_ref"))
+    expiry = {}
+    if isinstance(trace, dict) and "memory_expires_at_ms" in trace:
+        trace = dict(trace)
+        expiry["expires_at_ms"] = trace.pop("memory_expires_at_ms")
     return {
         "entry_id": row.get("entry_id"),
         "ts_ms": int(row.get("ts_ms") or 0),
@@ -89,7 +98,8 @@ def _parse_memory_row(row: dict[str, Any]) -> dict[str, Any]:
         "source": row.get("source") or "",
         "confidence": float(row.get("confidence") or 0.0),
         "created_by": row.get("created_by") or "",
-        "trace_ref": _deserialize_json(row.get("trace_ref")),
+        "trace_ref": trace,
+        **expiry,
         "tags": _deserialize_json(row.get("tags")),
         "session_id": row.get("session_id"),
         "run_id": row.get("run_id"),

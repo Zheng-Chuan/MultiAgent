@@ -10,7 +10,7 @@ import json
 import re
 from typing import Any
 
-from riskagent_backend.memory.semantic_indexer import _make_json_safe
+from riskagent_backend.memory.semantic_indexer import SemanticIndexer, _make_json_safe
 
 
 # ==================== 常量 ====================
@@ -257,18 +257,23 @@ def annotate_memory_hits_for_planning(
 
 def dedupe_memory_hits(hits: list[dict[str, Any]], *, limit: int) -> list[dict[str, Any]]:
     """对记忆命中去重."""
-    seen: set[str] = set()
-    results: list[dict[str, Any]] = []
+    unique: dict[str, dict[str, Any]] = {}
     for hit in hits:
         entry_id = hit.get("entry_id")
         if not isinstance(entry_id, str) or not entry_id:
             continue
-        if entry_id in seen:
-            continue
-        seen.add(entry_id)
-        results.append(hit)
-        if len(results) >= limit:
-            break
+        first = unique.setdefault(entry_id, dict(hit))
+        # A snippet is derived from the retained original, never borrowed by ID.
+        if all(first.get(k) == hit.get(k) for k in ("session_id", "run_id", "content", "ts_ms")):
+            score = hit.get("semantic_score")
+            if isinstance(score, (int, float)):
+                first["semantic_score"] = score
+    results = list(unique.values())[:max(0, limit)]
+    for hit in results:
+        hit.pop("reusable_snippet", None)
+        snippet = SemanticIndexer.build_reusable_snippet(hit)
+        if snippet:
+            hit["reusable_snippet"] = snippet
     return results
 
 
@@ -286,6 +291,7 @@ def summarize_hits(hits: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "hit_count": len(hits),
         "texts": lines,
+        "summary_text": "\n".join(lines),
         "memory_hits": [
             {
                 "entry_id": hit.get("entry_id"),
@@ -408,6 +414,7 @@ def extract_few_shot_examples(hits: list[dict[str, Any]]) -> list[dict[str, Any]
                 "decision_pattern": snippet.get("decision_pattern"),
                 "failure_boundary": snippet.get("failure_boundary"),
                 "applicable_conditions": snippet.get("applicable_conditions"),
+                "evidence_refs": snippet.get("evidence_refs"),
             }
         )
     return examples

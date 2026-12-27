@@ -258,42 +258,47 @@ class ProactiveBackEndWorkflow:
             )
             return blocked
 
-        decision = await self._moderator.moderate(
-            event=normalized_event,
-            candidate_agents=candidate_agents or default_candidate_agents_for_event(normalized_event),
-            context={
-                "run_id": run_context.get("run_id"),
-                "entry_type": run_context.get("entry_type"),
-                "task": {"task_id": provisional_task_id or normalized_event.get("event_id")},
-            },
-        )
-        task = build_task_from_event(
-            event=normalized_event,
-            route_decision=decision,
-        )
-        run_context["task_id"] = str(task.get("task_id") or "")
-        run_context["trigger_reason"] = str(decision.get("reason") or "")
-        run_context["route_decision"] = dict(decision)
-        task["run_context"] = run_context
-        task["event_context"] = {
-            "event": normalized_event,
-            "route_decision": decision,
-        }
-        result = await self._run_internal(
-            task=task,
-            run_context=run_context,
-            route_decision=decision,
-            source_event=normalized_event,
-        )
-        self._record_run_trace_snapshot(
-            result=result,
-            source_event=normalized_event,
-        )
-        self._proactive_budget.release_run(
-            run_id=str(run_context.get("run_id") or ""),
-            status=str(result.get("status") or "failed"),
-        )
-        return result
+        run_id = str(run_context["run_id"])
+        status = "failed"
+        try:
+            decision = await self._moderator.moderate(
+                event=normalized_event,
+                candidate_agents=candidate_agents or default_candidate_agents_for_event(normalized_event),
+                context={
+                    "run_id": run_context.get("run_id"),
+                    "entry_type": run_context.get("entry_type"),
+                    "task": {"task_id": provisional_task_id or normalized_event.get("event_id")},
+                },
+            )
+            task = build_task_from_event(
+                event=normalized_event,
+                route_decision=decision,
+            )
+            run_context["task_id"] = str(task.get("task_id") or "")
+            run_context["trigger_reason"] = str(decision.get("reason") or "")
+            run_context["route_decision"] = dict(decision)
+            task["run_context"] = run_context
+            task["event_context"] = {
+                "event": normalized_event,
+                "route_decision": decision,
+            }
+            result = await self._run_internal(
+                task=task,
+                run_context=run_context,
+                route_decision=decision,
+                source_event=normalized_event,
+            )
+            self._record_run_trace_snapshot(
+                result=result,
+                source_event=normalized_event,
+            )
+            status = str(result.get("status") or "failed")
+            return result
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        finally:
+            self._proactive_budget.release_run(run_id=run_id, status=status)
 
     async def run_cron_triggered_workflow(self, cron_task: CronTask) -> dict[str, Any]:
         """Cron 触发的任务统一走 system_event → ModeratorAgent → TaskGraphExecutor 主链.

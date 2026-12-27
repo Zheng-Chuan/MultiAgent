@@ -11,6 +11,9 @@ import math
 import re
 import uuid
 from typing import Any
+from copy import deepcopy
+
+from .ttl_policy import TTLPolicyEngine
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
 
@@ -18,7 +21,9 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
 class SemanticIndexer:
     """内置轻量语义索引器."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, capacity: int = 2000) -> None:
+        self._capacity = max(1, capacity)
+        self._ttl = TTLPolicyEngine()
         self._index: dict[str, dict[str, Any]] = {}
 
     @property
@@ -42,10 +47,18 @@ class SemanticIndexer:
             return
 
         entry_id = str(entry.get("entry_id") or uuid.uuid4().hex)
-        indexed_entry = dict(entry)
+        indexed_entry = deepcopy(entry)
         indexed_entry["semantic_text"] = text
         indexed_entry["semantic_vector"] = self._embed_text(text)
+        self._index.pop(entry_id, None)
         self._index[entry_id] = indexed_entry
+        if len(self._index) > self._capacity:
+            del self._index[next(iter(self._index))]
+
+    def remove_expired(self, *, now_ms: int) -> None:
+        for key, entry in list(self._index.items()):
+            if self._ttl.is_expired(entry, now_ms=now_ms):
+                del self._index[key]
 
     async def search(
         self,
@@ -54,6 +67,9 @@ class SemanticIndexer:
         enabled: bool = True,
         agent_id: str | None = None,
         limit: int = 10,
+        candidates: list[dict[str, Any]] | None = None,
+        session_id: str | None = None,
+        run_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         语义搜索长期记忆.
@@ -77,13 +93,23 @@ class SemanticIndexer:
         query_vec = self._embed_text(query_text)
         query_tokens = self._tokenize(query_text)
         scored: list[tuple[float, dict[str, Any]]] = []
-        for entry in self._index.values():
-            if agent_id and entry.get("scope") == "private" and entry.get("agent_id") != agent_id:
+        rows = self._index.values() if candidates is None else candidates
+        for row in rows:
+            if row.get("session_id") != session_id or (run_id is not None and row.get("run_id") != run_id):
+                continue
+            if self._ttl.is_expired(row) or row.get("scope") == "private":
+                continue
+            entry = self._index.get(row.get("entry_id"))
+            if not entry or self._ttl.is_expired(entry):
+                continue
+            # ID reuse or a replacement must not graft stale vectors or content
+            # onto a new record. Only score an exact match of the live row.
+            if candidates is not None and any(entry.get(k) != v for k, v in row.items()):
                 continue
             score = self._semantic_score(query_vec=query_vec, query_tokens=query_tokens, entry=entry)
             if score <= 0.0:
                 continue
-            hit = dict(entry)
+            hit = deepcopy(row)
             hit["semantic_score"] = round(score, 4)
             reusable_snippet = self.build_reusable_snippet(hit)
             if reusable_snippet:
@@ -93,7 +119,8 @@ class SemanticIndexer:
         scored.sort(key=lambda item: item[0], reverse=True)
         return [hit for _, hit in scored[: max(0, limit)]]
 
-    def build_reusable_snippet(self, entry: dict[str, Any]) -> dict[str, Any] | None:
+    @staticmethod
+    def build_reusable_snippet(entry: dict[str, Any]) -> dict[str, Any] | None:
         """构建可复用片段."""
         content = entry.get("content") if isinstance(entry.get("content"), dict) else {}
         decision_pattern = content.get("decision_pattern")

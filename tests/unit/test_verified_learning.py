@@ -276,7 +276,7 @@ async def test_unreviewed_skill_is_retained_but_not_injected_or_viewable(host, o
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["bound", "different_command", "different_run", "missing", "unusable"])
+@pytest.mark.parametrize("case", ["bound", "different_command", "different_run", "missing", "unusable", "same_ticket"])
 async def test_real_exposure_read_bound_to_delegate_and_receipt(host, case, monkeypatch):
     p = dict(security_id="X", currency="USD", quantity=1, delta=-709.5)
     monkeypatch.setattr(
@@ -287,6 +287,9 @@ async def test_real_exposure_read_bound_to_delegate_and_receipt(host, case, monk
     watchdog = ToolCallWatchdog()
     monkeypatch.setattr(tool_executor, "get_tool_call_watchdog", lambda: watchdog)
     active = plan(check=True)
+    if case == "same_ticket":
+        monkeypatch.setitem(TASK, "run_context", {"run_id": "run"})
+        monkeypatch.setitem(TASK, "run_id", "previous-attempt")
     result = await execute(active)
     assert result["status"] == "completed"
     if case == "different_command":
@@ -297,7 +300,8 @@ async def test_real_exposure_read_bound_to_delegate_and_receipt(host, case, monk
         result["receipts"].clear()
     final = await finish(host, active, result)
     learning = final["skill_learning"]
-    if case == "bound":
+    if case in ("bound", "same_ticket"):
+        assert result["receipts"][0]["run_id"] == "run"
         assert result["receipts"][0]["outputs"]["result"]["breaches"]
         assert learning["candidate"]["steps"] == [
             dict(description="monitor_desk_exposure", kind="tool_call", depends_on=[]),

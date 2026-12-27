@@ -79,7 +79,7 @@ class ProactiveBudgetManager:
         if status in {"completed", "success"}:
             self._consecutive_failures = 0
             return
-        if status in {"blocked", "throttled"}:
+        if status in {"blocked", "throttled", "cancelled"}:
             return
 
         self._consecutive_failures += 1

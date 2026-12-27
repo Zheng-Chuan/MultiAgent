@@ -26,7 +26,9 @@ Workflow / Agents
 | 共享工作记忆 | `List`: `shared:memory` | 保存 `plan`、`working_memory`、`final`、`approval` 等跨角色可见事件，格式统一为 `memory_entry.v1` |
 | 角色私有记忆 | `List`: `agent:{agent_id}:memory` | 保存各角色任务快照，用于角色隔离（监控 `memory_cross_talk_rate`），默认不互相串读 |
 | 运行上下文 | `Hash`: `run_context`（`run_id`） | 保存 `task_graph`、`execution_state`、`event_id`，供 `build_resume_payload()` 断点恢复 |
-| 运行摘要 | `Hash`: `run_summary`（`run_id`） | 保存 `critic` 生成的精简 `run_summary`，在恢复或后续规划时注入上下文 |
+| 运行摘要 | `Hash`: `run_summary`（`run_id`） | 保存 `critic` 生成的精简 `run_summary`，供审计查看，恢复时不向模型转发 |
+
+普通规划只使用会话内、未过期且与当前问题相关的共享记录。有显式运行编号时还须匹配该编号。空会话不读取历史，未指定会话的监控事件按事件编号隔离。语义索引只对当前有效原件排序，共享板、摘要、示例使用同一批筛选结果。私有笔记、工作流计划草稿和审批记录留作审计。已认证超限工单与断点恢复不走规划历史召回。会话编号本身不能证明身份，由接入方验证其归属。
 
 ### 1.2 无 Redis 时的进程内降级
 
@@ -39,16 +41,21 @@ Workflow / Agents
 
 ### 1.4 断点恢复链路
 
-调用方传入 `run_id`（及可选 `approval_decision`、`resume_from_step_id`）后：
-1. `MemoryStore.build_resume_payload()` 拉取 `run_context`、`run_summary`、近期 `shared:memory` 与私有记忆快照；
-2. [workflow_resume.py](../src/riskagent_backend/orchestration/workflow_resume.py) 若检测到 `approval_decision`，先回写审批结果；
-3. `TaskGraphExecutor` 保留已成功的 `completed_steps` 与历史 `receipts`，仅从目标节点及下游恢复执行。
+恢复时，执行器使用原任务图、审批状态、已完成节点和回执。默认不额外读取历史列表和摘要，内部审计按需显式指定 `build_resume_payload(..., include_history=True)`。面向模型的任务只给运行编号和恢复步骤。角色通过声明的直接依赖接收材料，缺少依赖或无法完整交付时停止。同一角色的多份结果分别保存在 `by_step` 中。详见 [委托边界测试](../tests/unit/test_scoped_delegation.py)。
 
 ---
 
-## 2. 技能沉淀与反投毒：`SkillStore`
+## 2. 技能沉淀与反投毒
 
-`SkillStore`（[skill_store.py](../src/riskagent_backend/skills/skill_store.py)）负责把成功任务的处置步骤沉淀为结构化 `skill.v1` 供后续规划复用。
+只有人工发布且当前生效的技能能进入规划和详情查询。保留旧的自动创建及修订记录。工作流终审依据 [实际交付与方法核验](../src/riskagent_backend/skills/verified_learning.py) 产生以下结果。
+
+| 结果 | 含义 |
+|---|---|
+| `ineligible` | 失败、证据不完整、恢复、涉及写操作等情形不产生方法候选。禁用记忆时不返回学习结果 |
+| `pending_review` | 完整的只读交付可以提出候选，限于步骤类型、角色或工具名及依赖序号。不带原文、参数或金额。候选尚未生效 |
+| `verified_use` | 编排器明确指认本轮展示过的人工技能，实际步骤和依赖一致，相关回执属于本次运行，交付和终审通过，反馈写入时版本仍一致 |
+
+展示本身不触发反馈。角色的报告仍需独立核实。当前由可信维护者使用内部存储接口发布方法，尚无独立审核界面。具体测试见 [技能学习边界](../tests/unit/test_verified_learning.py)。
 
 ### 2.1 多智能体与单智能体统一接入
 

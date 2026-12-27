@@ -17,9 +17,6 @@ from riskagent_backend.orchestration.workflow_agent_results import (
     require_successful_agent_result,
 )
 from riskagent_backend.orchestration.workflow_memory import persist_intent_memory
-from riskagent_backend.orchestration.workflow_resume import (
-    merge_resume_memory_into_planning_memory,
-)
 from riskagent_backend.orchestration.workflow_state import WorkflowRunState
 
 logger = logging.getLogger(__name__)
@@ -69,7 +66,9 @@ async def recognize_intent_and_retrieve_memory(
         if missing:
             return await pause_before_planning(state, runtime_task_store, missing)
     planning_memory = {"hits": [], "summary": {}}
-    if state.memory_enabled:
+    # An authenticated ticket uses fresh service data. Resumption reuses only
+    # declared dependencies. Neither can import a second informal source of facts.
+    if state.memory_enabled and alert_host is None and not state.resume_request:
         try:
             await persist_intent_memory(
                 memory_store=memory_store,
@@ -86,10 +85,5 @@ async def recognize_intent_and_retrieve_memory(
             # 记忆后端降级时不应阻断主执行链路.
             logger.warning("[ProactiveWorkflow] Planning memory degraded: %s", exc)
             planning_memory = {"hits": [], "summary": {}}
-        planning_memory = merge_resume_memory_into_planning_memory(
-            planning_memory=planning_memory,
-            resume_request=state.resume_request,
-            private_memory_enabled=state.private_memory_enabled,
-        )
     state.planning_memory = planning_memory
     state.is_resume = bool(state.resume_request)

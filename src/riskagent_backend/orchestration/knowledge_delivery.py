@@ -187,6 +187,30 @@ def _evidence(pin, kind):
     raise ValueError("unrecognized evidence kind")
 
 
+def _publication(ready, grant, document, pipeline):
+    basis = ("publisher", "case_id", "synthetic", "original_id", "cutoff", "order_id")
+    return ready(
+        document,
+        grant.order.subject,
+        as_of=grant.as_of,
+        pipeline=pipeline,
+        assignment={k: getattr(grant, k) for k in basis},
+    )
+
+
+def _check_pin(pin, grant, document):
+    expected = _expected(pin)
+    row = pin["row"]
+    if (
+        (document is not None and pin["source"] != document)
+        or pin["reader"] != grant.order.subject
+        or row["business_date"] != grant.order.business_date
+        or any(row[k] != getattr(grant, k) for k in _SCOPE)
+    ):
+        raise PermissionError("unbound release")
+    return expected
+
+
 def _deliver(
     resolve,
     current,
@@ -206,21 +230,7 @@ def _deliver(
             order = _ordered(request_for, grant)
 
             def lookup():
-                basis = (
-                    "publisher",
-                    "case_id",
-                    "synthetic",
-                    "original_id",
-                    "cutoff",
-                    "order_id",
-                )
-                return current(
-                    order.document,
-                    grant.order.subject,
-                    as_of=grant.as_of,
-                    pipeline=pipeline,
-                    assignment={k: getattr(grant, k) for k in basis},
-                )
+                return _publication(current, grant, order.document, pipeline)
 
             required = _ROUTES[order.purpose]
         else:
@@ -235,15 +245,7 @@ def _deliver(
             return denied
 
         pin = deepcopy(lookup())
-        expected = _expected(pin)
-        row = pin["row"]
-        if (
-            (routed and pin["source"] != order.document)
-            or pin["reader"] != grant.order.subject
-            or row["business_date"] != grant.order.business_date
-            or any(row[k] != getattr(grant, k) for k in _SCOPE)
-        ):
-            return denied
+        expected = _check_pin(pin, grant, order.document if routed else None)
 
         def still_assigned():
             active = resolve()

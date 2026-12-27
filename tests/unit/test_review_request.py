@@ -78,7 +78,9 @@ def test_no_proposal_obtains_a_receipt_or_raw_data(desk, proposal, status):
         reader.assert_not_called()
 
 
-@pytest.mark.parametrize("veto", ["step", "case", "order", "report", "unmatched", "scope"])
+@pytest.mark.parametrize(
+    "veto", ["step", "case", "order", "report", "unmatched", "scope"]
+)
 def test_veto_before_proposal(desk, assigned_split, veto):
     order, report = assigned_split
     if veto == "step":
@@ -196,6 +198,24 @@ def test_new_session_recovers_after_lost_ack_without_resubmitting(desk):
     result = desk.submit_confirmed(QUESTION, inbox=inbox, publication_fence=nullcontext)
     assert result == {"status": "unconfirmed"}
     inbox.lookup.return_value = NOTICE
-    assert replace(desk).recover(QUESTION, inbox=inbox) == dict(status="queued", **NOTICE)
+    assert replace(desk).recover(QUESTION, inbox=inbox) == dict(
+        status="queued", **NOTICE
+    )
     inbox.submit.assert_called_once()
     inbox.lookup.assert_called_once()
+
+
+def test_access_revoked_during_final_publication_check_hides_receipt(desk, pin):
+    def revoke(*args, **kwargs):
+        desk.resolve.return_value = None
+        return pin
+
+    inbox = Mock()
+
+    def lookup(**kwargs):
+        desk.ready.side_effect = revoke
+        return NOTICE
+
+    inbox.lookup.side_effect = lookup
+    assert desk.recover(QUESTION, inbox=inbox) == {"status": "blocked"}
+    inbox.submit.assert_not_called()

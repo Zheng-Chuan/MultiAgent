@@ -10,6 +10,8 @@
 
 [按工单用途选择知识来源](docs/hedge-review.md#read-by-purpose) 提供只读宿主接口。看已核准结论只读缓存，追查原因时再取原文定位、关系边和 Wiki 引用。分派、四路发布状态和风险截面都要复核。
 
+[自然语言与复核通知](docs/hedge-review.md#intent-and-notices) 区分查证、咨询、通知和销警。问答入口没有写入能力，复核待办通过独立授权提交，回执丢失后可换会话核对。
+
 **v0.17.0**　把申请审批、批准后执行和恢复原单拆开。可信事件试验 12/12，原始任务仍为 33/45。
 
 本仓库负责多智能体任务、工具、审批和恢复。任务执行界面与其他四个项目的前端统一在 [RiskAgent-FrontEnd](https://github.com/Zheng-Chuan/RiskAgent-FrontEnd) 维护。Python 包名 `riskagent_backend` 和现有服务接口继续兼容。

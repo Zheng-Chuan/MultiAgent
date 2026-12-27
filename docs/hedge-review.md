@@ -190,3 +190,43 @@ result = deliver_assigned(
 - 读第一路前和每次读取后都核对发布记录，每次读取前及交付前重查分派和工单用途。发现撤权、改派、换版、证据缺失或冲突即停止，返回 `blocked` 和只读标志，不回退到其他来源。所需数据源失联时同样停止。未选中的服务不参与在线读取，它的发布记录仍须通过。
 - `delivered` 仅代表交付了只读核查结果。宿主可从 `sources` 查看本次工单要求的来源，从 `evidence` 取得已验证的必要证据。不会改变风险状态或触发交易、审批、销警。调用方只可向获准读者展示结果。
 - 测试时服务端可设置 `require_all=True`，按审计顺序核实四路，但只交付原用途所需材料。对照时单独统计实际调用次数，不能把返回的来源列表长度当作调用次数。发布记录不保证每个外部服务此刻在线，跨系统也没有原子事务保证。
+
+<a id="intent-and-notices"></a>
+
+## 从提问到复核待办
+
+[ReviewDesk](../src/riskagent_backend/orchestration/review_request.py) 提供服务端 Python 入口。每次请求都由认证会话解析原工单。会话中的文字、模型返回的字段以及历史记录不能替换工单或指定接收人。
+
+| 使用者的要求 | 可交付的结果 | 能写入什么 |
+|---|---|---|
+| 解释原因或定位依据 | 采用上一节的解释或原文路径，校验交付物 | 无 |
+| 问流程、表意不清、要求销警 | 分别给出流程说明、追问或拒绝 | 无 |
+| 提醒复核人 | 在问答入口只返回 `confirmation_required`，明确尚未通知 | 无 |
+| 在独立入口确认复核请求 | 核实资格及原始提问，入箱后按回执读回 | 当前工单、本次更正版本的一条本地待办 |
+| 换会话追查之前的通知 | 重新鉴权，只读已有回执 | 无 |
+
+### 服务端绑定
+
+宿主通过 `resolve(request_id)` 读取正在生效的 `ReviewAccess(grant, document, allowed)`。须在可信会话下解析真实请求映射、权限版本和工单。`allowed` 是宿主按权限提供的冻结集合，可包含 `explanation`、`evidence`、`notify`。问答时建议器只拿到问题文本。宿主负责确认它可以交给所选客户端。
+
+```python
+from functools import partial
+from riskagent_backend.orchestration.review_request import ReviewDesk
+
+desk = ReviewDesk(
+    request_id=request_id, resolve=resolve, source=hedge_source,
+    matches=question_matches, ready=partial(ready, registry),
+    pipeline=pipeline, readers=readers,
+)
+answer = desk.ask(question, propose=partial(propose, agent=client))
+```
+
+`question_matches` 由 AgenticRAG 的 `tools.hedge` 提供，`propose` 来自 MixedRAG 的 `review_intent`。`ready`、`readers` 与上节一致。若服务隔离，可绑定具有相同入参和返回结构的适配器。模型选错用途可能让人收到不合适的回答，不能据此调用提交入口。
+
+### 确认、入箱与恢复
+
+1. 由独立的可信入口核对当前工单、接收人、原始提问和发布版本。明确确认后，按 RiskData 的 `ReviewInbox.authorize` 约定绑定上述内容和授权到期时间。宿主不得将此入口作为问答工具。
+2. 调用 `desk.submit_confirmed(question, inbox=inbox, publication_fence=partial(publication_fence, source_db))`。先锁定权限目录，再锁定发布库，锁内只做本地读回和提交。目录与发布库使用不同文件。任一方撤权、换版、提问改写或工单关闭都会使旧确认失效。
+3. `queued` 表示待办已写入本地复核收件箱且读回一致。它不证明有人读过消息或已经复核。响应丢失时保留 `unconfirmed`，新会话调用 `desk.recover(question, inbox=inbox)`，不靠重新提交判断是否成功。`blocked` 表示当前请求无权继续或依据不可用，历史回执仍由账本保留。
+
+详情见[宿主测试](../tests/unit/test_review_request.py)。原有只读入口保持兼容。

@@ -1,7 +1,7 @@
 """
 Skill 使用跟踪和置信度动态更新.
 
-在 Skill 注入时记录使用, 在执行完成后根据执行结果和 Critic 评审结果更新置信度.
+分别记录展示与实际采用。仅可核验的使用会进入置信度更新。
 
 设计约束:
 - 多Agent架构不变量: 置信度更新不改变多 Agent 协作流程.
@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from riskagent_backend.skills.skill_contract import approved_skill, skill_version
 from riskagent_backend.skills.skill_store import SkillStore
 
 logger = logging.getLogger(__name__)
@@ -43,12 +44,35 @@ class SkillUsageTracker:
         self._fail_delta = fail_delta
         # run_id -> list[{skill_id, phase}]
         self._tracking: dict[str, list[dict[str, str]]] = {}
+        self._shown: dict[str, dict[str, str]] = {}
+
+    def track_injection(self, run_id: str, versions: dict[str, str]) -> None:
+        """Replace the previous attempt's suggestions, without recording any usage."""
+        self._tracking.pop(run_id, None)
+        self._shown[run_id] = dict(versions)
+
+    async def confirm_method(self, run_id: str, skill_id: str, steps: list[dict]) -> bool:
+        """Verify the active plan's explicit reference against the observed procedure."""
+        version = self._shown.get(run_id, {}).get(skill_id)
+        if not version or not steps:
+            return False
+        current = await self._store.get(skill_id)
+        if (not current or not approved_skill(current)
+                or skill_version(current) != version or current.get("steps") != steps):
+            return False
+        self._tracking[run_id] = [
+            {"skill_id": skill_id, "phase": "execution", "version": version}
+        ]
+        return True
 
     def track_usage(self, skill_id: str, *, run_id: str, phase: str = "planning") -> None:
-        """记录 Skill 在某次 run 中被使用. 在注入时调用.
+        """底层接口，仅用于已证实采用的 Skill。
 
         同一 run 中同一 skill_id 只记录一次 (去重).
         """
+        # Manual, standalone accounting only. A planning run must confirm its trace.
+        if run_id in self._shown:
+            return
         if run_id not in self._tracking:
             self._tracking[run_id] = []
         entries = self._tracking[run_id]
@@ -95,7 +119,7 @@ class SkillUsageTracker:
                 old_status = str(old_skill.get("status", "active"))
 
                 updated = await self._store.update_confidence(
-                    skill_id, success, delta=delta
+                    skill_id, success, delta=delta, expected_version=entry.get("version"),
                 )
 
                 new_confidence = float(updated.get("confidence", 0.5))
@@ -126,3 +150,4 @@ class SkillUsageTracker:
     def clear_tracking(self, run_id: str) -> None:
         """清理某次 run 的跟踪记录."""
         self._tracking.pop(run_id, None)
+        self._shown.pop(run_id, None)

@@ -60,11 +60,11 @@ class SkillProposer:
         6. 返回提案结果: {action, skill_id, similarity_score, reason}
         """
         # 1. 检查 confidence 和 ok
-        ok = bool(critic_final.get("ok", False))
+        ok = critic_final.get("ok") is True
         confidence = critic_final.get("confidence")
-        if not isinstance(confidence, (int, float)):
-            confidence = 0.9 if ok else 0.4
-        confidence = min(1.0, max(0.0, float(confidence)))
+        if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
+            return dict(action="skipped", skill_id=None, similarity_score=0.0,
+                        reason="missing_or_invalid_review_confidence")
 
         if not ok or confidence < self._confidence_threshold:
             return {
@@ -110,6 +110,8 @@ class SkillProposer:
             logger.warning("find_similar failed: %s", exc)
             similar = []
 
+        # Similarity cannot grant permission to replace an approved method.
+        similar = [s for s in similar if s.get("write_origin") != "manual"]
         if similar:
             existing = similar[0]
             similarity_score = float(
@@ -205,10 +207,7 @@ class SkillProposer:
             task=task, orchestrator_output=orchestrator_output
         )
 
-        ok = bool(critic_final.get("ok", False))
-        confidence = critic_final.get("confidence")
-        if not isinstance(confidence, (int, float)):
-            confidence = 0.9 if ok else 0.4
+        confidence = critic_final["confidence"]
 
         return {
             "name": name,

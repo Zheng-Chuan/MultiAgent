@@ -3,7 +3,7 @@
 
 从 proactive_workflow._run_internal 提取:
 - Step 5: 汇总 delegate 结果 + Critic 终审 (receipt 归一化)
-- Step 6: 运行产物记忆持久化 + Skill 置信度更新 / 修订 / 提议
+- Step 6: 运行产物记忆持久化 + 只读方法候选与已核实的使用反馈
 - Step 7: 构建最终结果 + 审批记忆 / run context 保存
 """
 
@@ -21,7 +21,7 @@ from riskagent_backend.orchestration.workflow_result_builder import (
 )
 from riskagent_backend.orchestration.workflow_state import WorkflowRunState
 from riskagent_backend.proactive_agents import ProactiveAgentResult
-from riskagent_backend.skills import SkillProposer, SkillReviser
+from riskagent_backend.skills.verified_learning import delivery_issue, observed_method
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +43,10 @@ async def run_finalization_stage(
     execution_result = state.execution_result
     orchestrator_result = state.orchestrator_result
     critic_result = state.critic_result
+    # Recovery can replace the original proposal. Review the executable plan.
+    active = state.active_task_graph or orchestrator_result.output
+    if "plan_steps" in active:
+        orchestrator_result = replace_output(orchestrator_result, output=active)
 
     # ===== Step 5: Results Aggregation & Final Review =====
     delegate_results = execution_result.get("delegate_results", {})
@@ -67,6 +71,17 @@ async def run_finalization_stage(
         critic_output=critic_final_result.output,
         receipts=execution_result.get("receipts", []),
     )
+    issue = delivery_issue(execution_result)
+    if (not critic_final_result.ok or not isinstance(critic_final_result.output, dict)
+            or critic_final_result.output.get("ok") is not True):
+        issue = issue or "final_review_failed"
+    if issue:
+        critic_final_output["ok"] = False
+        issues = critic_final_output.get("issues")
+        critic_final_output["issues"] = [
+            *(issues if isinstance(issues, list) else []),
+            dict(code=issue, severity="HIGH", message="终态或交付依据未通过核验"),
+        ]
     critic_final_result = replace_output(
         critic_final_result,
         output=critic_final_output,
@@ -78,11 +93,15 @@ async def run_finalization_stage(
         "run_summary": {},
         "summary_entry": None,
     }
-    if memory_enabled and not requires_manual_approval(
+    can_learn = (memory_enabled and not issue and not critic_final_output.get("issues")
+                 and not critic_final_output.get("require_human_approval"))
+    if can_learn and requires_manual_approval(
         critic_output=critic_result.output,
         receipts=execution_result.get("receipts", []),
         approval_records=execution_result.get("approval_records", []),
     ):
+        can_learn = False
+    if can_learn:
         try:
             persisted_memory = await memory_store.persist_run_artifacts(
                 run_id=run_id,
@@ -93,63 +112,6 @@ async def run_finalization_stage(
         except Exception as exc:
             logger.warning("[ProactiveWorkflow] Persist run artifacts degraded: %s", exc)
     state.persisted_memory = persisted_memory
-
-    # Skill 置信度更新: 基于执行结果和 Critic 评审更新被注入 Skill 的置信度
-    tracked_skill_ids = skill_usage_tracker.get_tracked_skills(run_id)
-    try:
-        execution_had_failures = execution_result.get("status") != "completed"
-        skill_updates = await skill_usage_tracker.update_after_execution(
-            run_id=run_id,
-            execution_success=not execution_had_failures,
-            critic_ok=critic_final_result.output.get("ok", False),
-        )
-        for update in skill_updates:
-            logger.info(
-                "Skill %s confidence updated: %.2f -> %.2f (status: %s -> %s)",
-                update["skill_id"],
-                update["old_confidence"],
-                update["new_confidence"],
-                update["old_status"],
-                update["new_status"],
-            )
-    except Exception as exc:
-        logger.warning("Skill confidence update failed: %s", exc)
-    finally:
-        skill_usage_tracker.clear_tracking(run_id)
-
-    # Skill 改进闭环: 当 Skill 被使用但产生次优结果时, 提议修订
-    try:
-        reviser = SkillReviser(skill_store)
-        for skill_id in tracked_skill_ids:
-            proposal = await reviser.check_and_propose_revision(
-                skill_id=skill_id,
-                run_id=run_id,
-                execution_result=execution_result.get("final_output", {}),
-                critic_final=critic_final_result.output,
-            )
-            if proposal:
-                await reviser.apply_revision(skill_id=skill_id, proposal=proposal)
-                logger.info("Skill %s revised: %s", skill_id, proposal.reason)
-    except Exception as exc:
-        logger.warning("Skill revision failed: %s", exc)
-
-    # SkillProposer: 从高质量完成的 run 中提取可复用模式
-    try:
-        skill_proposer = SkillProposer(skill_store)
-        skill_proposal = await skill_proposer.propose(
-            run_id=run_id,
-            task=task,
-            critic_final=critic_final_result.output,
-            orchestrator_output=(
-                orchestrator_result.output
-                if isinstance(orchestrator_result.output, dict)
-                else {}
-            ),
-            receipts=execution_result.get("receipts", []),
-        )
-        logger.info("skill_proposal: %s", skill_proposal)
-    except Exception as exc:
-        logger.warning("Skill proposal failed: %s", exc)
 
     # ===== Step 7: Result Building & Context Save =====
     result = build_workflow_result(
@@ -172,6 +134,31 @@ async def run_finalization_stage(
         route_decision=state.route_decision,
         start_time=state.start_time,
     )
+
+    # A successful delivery can suggest a procedure. It cannot authorize
+    # automatic publication of the underlying task or the reviewer's prose.
+    learning = {"status": "ineligible"}
+    try:
+        if can_learn and not state.is_resume and result.get("status") == "completed":
+            steps = observed_method(active, execution_result, run_id=task.get("run_id") or task_id)
+            if steps:
+                learning = {"status": "pending_review", "candidate": {"steps": steps}}
+                evidence = active.get("evidence") or {}
+                chosen = evidence.get("adopted_skill_id")
+                if isinstance(chosen, str) and await skill_usage_tracker.confirm_method(run_id, chosen, steps):
+                    updates = await skill_usage_tracker.update_after_execution(
+                        run_id=run_id, execution_success=True, critic_ok=True,
+                    )
+                    if updates:
+                        learning = {"status": "verified_use", "skill_id": chosen}
+    except Exception as exc:
+        logger.warning("Skill feedback skipped: %s", exc)
+    finally:
+        if skill_usage_tracker is not None:
+            skill_usage_tracker.clear_tracking(run_id)
+
+    if memory_enabled:
+        result["skill_learning"] = learning
     if memory_enabled and isinstance(result.get("approval_trace"), list) and result.get("approval_trace"):
         try:
             result["approval_memory"] = await memory_store.persist_approval_memory(
@@ -208,6 +195,7 @@ async def run_finalization_stage(
                     "shared_memory_board": result.get("shared_memory_board", []),
                     "private_memory_state": result.get("private_memory_state", {}),
                     "run_summary": result.get("run_summary", {}),
+                    "skill_learning": learning,
                     "final_output": result.get("final_output", {}),
                 },
             )

@@ -371,6 +371,8 @@ class ProactiveBackEndWorkflow:
         
         try:
             memory_store = get_memory_store()
+            # A failed, cancelled, or concurrent attempt must not share feedback state.
+            run_tracker = SkillUsageTracker(self._skill_store)
             state = WorkflowRunState(
                 task=task,
                 run_context=run_context,
@@ -413,7 +415,7 @@ class ProactiveBackEndWorkflow:
                 critic_agent=self._critic_agent,
                 runtime_task_store=runtime_task_store,
                 skill_store=self._skill_store,
-                skill_usage_tracker=self._skill_usage_tracker,
+                skill_usage_tracker=run_tracker,
                 memory_store=memory_store,
             )
             # ===== Step 4: TaskGraph Execution =====
@@ -427,7 +429,7 @@ class ProactiveBackEndWorkflow:
                 analyst_agent=self._analyst_agent,
                 orchestrator_agent=self._orchestrator_agent,
                 skill_store=self._skill_store,
-                skill_usage_tracker=self._skill_usage_tracker,
+                skill_usage_tracker=run_tracker,
             )
 
             # ===== Step 5-7: Final Review, Memory/Skill Lifecycle, Result Building =====
@@ -437,7 +439,7 @@ class ProactiveBackEndWorkflow:
                 memory_store=memory_store,
                 critic_agent=self._critic_agent,
                 skill_store=self._skill_store,
-                skill_usage_tracker=self._skill_usage_tracker,
+                skill_usage_tracker=run_tracker,
             )
 
         except Exception as e:

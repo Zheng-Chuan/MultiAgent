@@ -157,6 +157,9 @@ async def build_orchestrator_context(
         context["memory"] = planning_memory.get("summary", {})
     # Skill 注入: 以结构化 few-shot 形式增强规划能力
     try:
+        # Do not credit an earlier attempt if re-planning fails to load skills.
+        if run_id is not None and skill_usage_tracker is not None:
+            skill_usage_tracker.clear_tracking(run_id)
         skill_injector = SkillInjector(skill_store)
         intent_str: str | None = None
         if isinstance(intent, dict):
@@ -167,14 +170,8 @@ async def build_orchestrator_context(
             skill_enabled=memory_enabled,
         )
         context["skills"] = skill_payload
-        # Skill 使用跟踪: 记录被注入的 skill_id 用于后续置信度更新
-        if run_id is not None:
-            for skill in skill_payload.get("skills", []):
-                skill_id = skill.get("skill_id")
-                if skill_id:
-                    skill_usage_tracker.track_usage(
-                        skill_id, run_id=run_id, phase=phase
-                    )
+        if run_id is not None and skill_usage_tracker is not None:
+            skill_usage_tracker.track_injection(run_id, skill_injector.last_injected_versions)
     except Exception as exc:
         logger.warning("Skill injection failed: %s", exc)
         context["skills"] = {

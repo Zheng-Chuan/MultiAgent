@@ -7,6 +7,8 @@ Skill 契约定义.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 import uuid
 from dataclasses import dataclass
@@ -20,6 +22,22 @@ WRITE_ORIGIN_VALUES = {"auto", "manual", "revision"}
 
 def _is_non_empty_str(v: Any) -> bool:
     return isinstance(v, str) and bool(v.strip())
+
+
+def approved_skill(skill: dict[str, Any]) -> bool:
+    """Only an active, operator-published method may enter a shared prompt."""
+    return skill.get("status") == "active" and skill.get("write_origin") == "manual"
+
+
+def skill_version(skill: dict[str, Any]) -> str:
+    """Ignore query-dependent ranking scores, but bind content and eligibility."""
+    fields = (
+        "skill_id", "status", "write_origin", "name", "summary", "steps", "tags",
+        "applicable_conditions", "failure_boundary", "updated_at", "confidence",
+        "created_at", "usage_count",
+    )
+    encoded = json.dumps([skill.get(k) for k in fields], sort_keys=True, allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def new_skill_id() -> str:

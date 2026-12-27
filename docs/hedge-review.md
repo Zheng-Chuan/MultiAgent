@@ -114,3 +114,39 @@ investigation = inquire_hedge(
 - `investigated` 表示只读调查已执行。`report.stop` 为 `budget` 时还有未查材料，为 `missing` 时已查完但仍缺证，为 `complete` 时四个假设均可判定。三者都不触发审批、待办写入或销警。`blocked` 不带工单材料，`not_applicable` 表示当前没有已核实的持续超限。
 
 一笔原委托 150、累计成交 150 且无作废的工单，仍可能超出 59.50。先看原仓加完整委托能否回到限额内，再查偏差，避免把委托规模问题归到执行环节。
+
+## 更正发布后，旧回答还能用吗？
+
+以 R8 为例。风险报告和成交流水没有变化，但审核通过的持仓明细更正了旧输入下的估值。原先支持“重估加重超限”的材料失效，现在应引用“其他持仓数量变化”。同日其他交易台的工单仍按各自已核准的材料回答。
+
+在宿主绑定的受控纠错目录中，把回答缓存当作一个独立读取方。用 RiskData 的 `CorrectionView` 按文档增量更新，确保只接受已审核、原始证据仍有效的修订。缓存只保存单行确认事实与确定性中文解释，发布序号、内容摘要和读取主体由投影绑定。缓存不保存授权，不接收任意回复或工具指令。
+
+```python
+from functools import partial
+from riskagent_backend.orchestration.knowledge_delivery import (
+    build_cache, deliver_correction, read_cache,
+)
+
+# 索引工作进程处理当前读者有权读取的发布事件。
+cache_view.sync(build_cache)
+
+# 请求进程使用服务端预先绑定的授权、登记簿和四个只读函数。
+result = deliver_correction(
+    resolve=resolve_assignment,
+    current=read_current_review,
+    readers={
+        "vector": read_vector_for_actor,
+        "graph": read_graph_for_actor,
+        "wiki": read_wiki_for_actor,
+        "cache": partial(read_cache, cache_view),
+    },
+)
+```
+
+`resolve_assignment()` 获取当前 `HedgeAssignment`。`read_current_review()` 必须按这一分派从 RiskData 读取最新有效修订，将分派的观察时点作为 `as_of` 传给 `corrections.current`，验证审核、适用期、证据来源及对应的风险截面。不得由聊天请求直接传入登记结果。每个只读函数都接收同一版本记录的独立副本，实际检查相应存储后返回该版本记录及其 `kind`。绑定函数属于可信宿主代码。
+
+1. 先校验读者、工单、业务日、交易台、账簿、标的和币种，再进入四个读取方。每次读取前复核权限和授权代次。
+2. 四份结果都要与已审核原件的版本、内容摘要、行和证据摘要完全相同。换版、缺项、旧缓存、撤回、越权、额外指令或中途修改参数时，只返回 `blocked` 和只读标记。回滚重新发布旧内容时必须使用新版本，不能沿用旧缓存。
+3. 交付前再查一次最新发布和当前分派。`delivered` 返回带 `[correction]` 引用的确定性说明与对应 `pin`。它只能说明此次核准的超限原因，没有销警、执行或派发权限。
+
+四路可以分别更新。任一路尚未追上时暂停该回答，因此可能短时不可用。这里保证的是读取时的一致性检查，不提供跨库原子写入，也不能追回已经交给客户端的旧回复。验证见 `tests/unit/test_knowledge_delivery.py`。

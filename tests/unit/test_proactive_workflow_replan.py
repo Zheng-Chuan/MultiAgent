@@ -797,16 +797,15 @@ def test_proactive_workflow_persists_memory_and_supports_resume_from_run_id():
     assert calls["engineer"] == 1
     assert calls["analyst"] == 2
     assert second_exec.get("resume_history")[0].get("resume_from_step_id") == "s2"
-    assert len(second.get("resume_memory_state") or []) == 1
-    assert len(second.get("memory_hits") or []) == 2
-    assert (second.get("planning_memory") or {}).get("resume_memory_state_count") == 1
+    # Recovery uses the saved graph in host state. A worker has only a cursor and
+    # its direct inputs. Stale history must not be re-injected into the response.
+    assert not second.get("resume_memory_state")
+    assert not second.get("memory_hits")
+    assert not (second.get("planning_memory") or {}).get("resume_memory_state_count")
     assert (second.get("run_summary") or {}).get("text") == "完成总结"
-    assert isinstance(seen_resume_context.get("resume_context"), dict)
-    assert len((seen_resume_context.get("resume_context") or {}).get("memory_state") or []) == 1
-    assert len((seen_resume_context.get("resume_context") or {}).get("shared_memory_board") or []) == 1
-    assert "risk_analyst" in ((seen_resume_context.get("resume_context") or {}).get("private_memory_state") or {})
-    assert isinstance((seen_resume_context.get("resume_context") or {}).get("execution_state"), dict)
-    assert isinstance((seen_resume_context.get("resume_context") or {}).get("task_graph"), dict)
+    assert seen_resume_context["resume_context"] == {
+        "run_id": first_run_id, "resume_from_step_id": "s2",
+    }
 
 
 def test_proactive_workflow_omits_memory_fields_when_memory_disabled():

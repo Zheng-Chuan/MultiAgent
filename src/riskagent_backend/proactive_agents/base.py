@@ -15,9 +15,9 @@ import os
 from contextvars import ContextVar
 import logging
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
-from riskagent_backend.agents.base import AgentResult, BaseAgent
+from riskagent_backend.agents.base import BaseAgent
 from riskagent_backend.contracts.event import EventType, new_event
 from riskagent_backend.governance.prompt_guard import (
     UNTRUSTED_DATA_SYSTEM_INSTRUCTION,
@@ -73,7 +73,6 @@ def _get_remediation_manager():
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from riskagent_backend.prompts.tiered_prompt_builder import (
-        PromptTier,
         TieredPromptBuilder,
     )
 
@@ -89,6 +88,8 @@ _PERCEPTION_SOURCES = frozenset({
 })
 
 logger = logging.getLogger(__name__)
+
+_MAX_HANDOFF_CHARS = 16 * 1024
 
 _CURRENT_RUN_SCRATCH: ContextVar[dict[str, Any] | None] = ContextVar(
     "_CURRENT_RUN_SCRATCH", default=None
@@ -674,9 +675,6 @@ class BaseProactiveAgent:
         # 获取最新的信念
         recent_beliefs = self.get_beliefs()[-5:]  # 最近 5 个信念
 
-        # 获取活跃的愿望
-        active_desires = self.get_active_desires()
-
         # 检查是否有需要主动处理的情况
         for belief in recent_beliefs:
             # 跳过已处理的信念 (RFC-006 信念去重)
@@ -911,15 +909,20 @@ class BaseProactiveAgent:
 
                 # A bounded worker already has a delegated objective. Decide directly
                 # from scoped inputs and observed receipts, without a planning round trip.
-                if (budget_timeout_s is not None and self._name in {"risk_analyst", "system_engineer"}
+                if (self._name in {"risk_analyst", "system_engineer"}
                         and isinstance(ctx.get("task_graph_node"), dict)):
                     parents = ctx.get("upstream_outputs") or {}
                     sources = [key for key in ctx.get("parent_step_ids", []) if key in parents]
                     if "assignment" not in scratch:
-                        scratch["assignment"] = self._format_context({
+                        # Deliver every assigned source, or stop before any model/tool call.
+                        # Never silently drop a constraint at a serialization boundary.
+                        assignment = wrap_untrusted_data({
                             "node": ctx["task_graph_node"],
                             "upstream_outputs": {key: parents[key] for key in sources},
-                        })
+                        }, source="worker_context")
+                        if len(assignment) > _MAX_HANDOFF_CHARS:
+                            raise ValueError("delegation_input_too_large")
+                        scratch["assignment"] = assignment
                     # An evidence-bound worker synthesizes only its direct parent
                     # outputs. Further acquisition belongs to the parent plan.
                     node = ctx["task_graph_node"]

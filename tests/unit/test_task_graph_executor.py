@@ -182,7 +182,7 @@ def test_task_graph_executor_records_parallel_timeline_for_delegate_branches():
     assert s2["started_at_ms"] <= s1["finished_at_ms"]
 
 
-def test_task_graph_executor_degrades_unknown_delegate_targets():
+def test_task_graph_executor_rejects_unknown_delegate_targets():
     async def _fake_analyst(*, task, context=None):
         del task, context
         return ProactiveAgentResult(
@@ -224,14 +224,13 @@ def test_task_graph_executor_degrades_unknown_delegate_targets():
         )
     )
 
-    assert result.get("status") == "completed"
-    # memory_agent 和 analysis_agent 不再静默回退到 risk_analyst, 而是降级为 finalize
-    trace = ((result.get("task_graph_execution") or {}).get("trace") or [])
-    delegate_steps = [item for item in trace if item.get("kind") == "delegate"]
-    assert [item.get("target_agent") for item in delegate_steps] == ["memory_agent", "analysis_agent"]
-    node_outputs = (result.get("task_graph_execution") or {}).get("node_outputs") or {}
-    for step_id in ("s1", "s2"):
-        assert node_outputs.get(step_id, {}).get("degraded") is True
+    assert result["status"] == "failed"
+    trace = result["task_graph_execution"]["trace"]
+    assert [item["target_agent"] for item in trace] == ["memory_agent", "analysis_agent"]
+    assert all(item["status"] == "failed" and item["error"] == "unregistered_delegate" for item in trace)
+    assert not result["task_graph_execution"]["node_outputs"]
+    assert not result["delegate_results"]
+    assert result["final_output"]["task_graph_completed"] is False
 
 
 def test_task_graph_executor_runs_tool_call_via_tool_executor_and_emits_receipt():

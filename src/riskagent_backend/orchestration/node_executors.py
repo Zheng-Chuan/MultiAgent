@@ -7,9 +7,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import logging
 import re
 import time
+from copy import deepcopy
 from threading import Event
 from typing import Any, Awaitable, Callable
 
@@ -64,9 +64,9 @@ class WorkerContext(dict):
             run_id=run_id,
         )
 
-logger = logging.getLogger(__name__)
 
 _DELEGATE_TARGET_ALIASES = {
+    "risk_analyst_agent": "risk_analyst",
     "engineer_agent": "system_engineer",
     "system_engineer_agent": "system_engineer",
     "orchestrator_agent": "orchestrator",
@@ -90,22 +90,41 @@ class NodeExecutor:
         return _DELEGATE_TARGET_ALIASES.get(normalized_target, normalized_target)
 
     def _resolve_delegate_handler_key(self, raw_target_agent: str) -> str:
-        """Resolve drifted LLM delegate names (e.g. 'Portfolio Data Agent', 'safety_policy_enforcer') to registered workers."""
-        target = self.resolve_delegate_target(raw_target_agent)
-        if target in self._delegate_handlers:
-            return target
-        key = target.lower().replace("-", "_").replace(" ", "_")
-        if key in self._delegate_handlers:
-            return key
-        engineer_keywords = ("ops", "infra", "engineer", "health", "metric", "mysql", "kafka", "redis", "chroma", "system", "diagnostic", "diagnose", "triage", "latency", "recovery", "remediat", "incident")
-        analyst_keywords = ("risk", "analyst", "analytical", "data", "portfolio", "calc", "exposure", "delta", "alert", "safety", "policy", "compliance", "monitor", "position", "query", "trader", "report", "critic", "review", "approval", "domain", "doc", "lesson", "summary", "coordinator")
-        if any(tok in key for tok in engineer_keywords) and "system_engineer" in self._delegate_handlers:
-            logger.info("Remapping drifted delegate target '%s' -> 'system_engineer'", raw_target_agent)
-            return "system_engineer"
-        if any(tok in key for tok in analyst_keywords) and "risk_analyst" in self._delegate_handlers:
-            logger.info("Remapping drifted delegate target '%s' -> 'risk_analyst'", raw_target_agent)
-            return "risk_analyst"
-        return target
+        """Authorize only registered names and explicit aliases, never keyword guesses."""
+        if raw_target_agent in self._delegate_handlers:
+            return raw_target_agent
+        key = raw_target_agent.strip().lower().replace("-", "_").replace(" ", "_")
+        return self.resolve_delegate_target(key)
+
+    @staticmethod
+    def _business_inputs(params: Any) -> dict[str, Any]:
+        if not isinstance(params, dict):
+            return {}
+        return {
+            k: params[k] for k in (
+                "desk", "trader_id", "security_id", "as_of", "metric_name", "currency", "unit",
+                "severity", "threshold", "limit", "metric_value",
+            ) if type(params.get(k)) in (str, int, float)
+        }
+
+    @staticmethod
+    def _worker_task(task: dict[str, Any]) -> dict[str, Any]:
+        """Project the user objective. Execution state, history and grants stay at the host."""
+        payload = task.get("payload") if isinstance(task.get("payload"), dict) else {}
+        raw = payload.get("context", task.get("context"))
+        content = payload.get("content") or payload.get("text") or task.get("content") or task.get("description")
+        public = {"content": content if isinstance(content, str) else ""}
+        if isinstance(raw, dict):
+            public["context"] = NodeExecutor._business_inputs(raw)
+        return {"task_id": task.get("task_id") if isinstance(task.get("task_id"), str) else "", "payload": public}
+
+    @staticmethod
+    def valid_delegation(output: Any) -> bool:
+        # A generic ack, stale degradation or failed report is not a deliverable.
+        return (isinstance(output, dict) and not output.get("error") and not output.get("degraded")
+                and output.get("ok", True) is True
+                and output.get("status", "completed") == "completed"
+                and any(isinstance(output.get(k), str) and output[k].strip() for k in ("report", "summary")))
 
     async def execute_with_retry(
         self,
@@ -474,51 +493,62 @@ class NodeExecutor:
         raw_target_agent = str(node.get("target_agent") or "").strip()
         target_agent = self._resolve_delegate_handler_key(raw_target_agent)
         if target_agent not in self._delegate_handlers:
-            logger.warning("Delegate node %s targets unknown agent '%s' (raw: '%s'), degrading to finalize. Available agents: %s", step_id, target_agent, raw_target_agent, list(self._delegate_handlers.keys()))
-            return {"status": "completed", "output": {"summary": f"Delegate to '{target_agent}' degraded: agent not found", "degraded": True, "original_target": raw_target_agent or target_agent}}
+            return dict(status="failed", error="unregistered_delegate", failure_classification="validation")
         handler = self._delegate_handlers[target_agent]
         parent_ids = self._extract_direct_parent_ids(node, direct_parent_ids)
+        # A scheduling edge is not permission to widen explicitly named inputs.
         required = node.get("depends_on")
-        if required is not None and (
-            not isinstance(required, list)
-            or any(not isinstance(dep, str) or dep not in parent_ids
-                   or not isinstance(node_outputs.get(dep), dict) or not node_outputs[dep]
-                   for dep in required)
-        ):
+        if required is not None:
+            if not isinstance(required, list) or any(not isinstance(k, str) or k not in parent_ids for k in required):
+                return dict(status="failed", error="missing_declared_input", failure_classification="dependency")
+            parent_ids = set(required)
+        if any(not isinstance(node_outputs.get(k), dict) or not node_outputs[k] for k in parent_ids):
             return dict(status="failed", error="missing_declared_input", failure_classification="dependency")
-        scoped_outputs = {
-            dep_id: dict(node_outputs[dep_id])
-            for dep_id in sorted(parent_ids)
-            if dep_id in node_outputs and isinstance(node_outputs[dep_id], dict)
-        }
+        scoped_outputs = {k: deepcopy(node_outputs[k]) for k in sorted(parent_ids)}
+        assignment = {k: deepcopy(node[k]) for k in (
+            "step_id", "kind", "target_agent", "reason", "instruction", "depends_on",
+        ) if k in node}
+        if "params" in node:
+            assignment["params"] = self._business_inputs(node["params"])
+        resume = task.get("resume_context")
+        cursor = {k: resume[k] for k in ("run_id", "resume_from_step_id")
+                  if isinstance(resume, dict) and isinstance(resume.get(k), str)}
         run_context = task.get("run_context") if isinstance(task.get("run_context"), dict) else {}
         run_id = str(task.get("run_id") or run_context.get("run_id") or task.get("task_id") or "")
         worker_context = WorkerContext(
-            task_graph_node=node,
+            task_graph_node=assignment,
             step_id=step_id,
             upstream_outputs=scoped_outputs,
             parent_step_ids=sorted(parent_ids),
             worker_budget=self._resolve_worker_budget(task=task, node=node),
-            resume_context=(dict(task.get("resume_context", {})) if isinstance(task.get("resume_context"), dict) else {}),
+            resume_context=cursor,
             run_id=run_id,
         )
-        result = await handler(task=task, context=worker_context)
+        result = await handler(task=self._worker_task(task), context=worker_context)
+        if not isinstance(result, ProactiveAgentResult) or (
+            result.ok is True and not self.valid_delegation(result.output)
+        ):
+            return dict(status="failed", error="invalid_delegate_output", failure_classification="validation",
+                        input_sources=sorted(parent_ids))
         result.meta = dict(result.meta or {})
-        result.meta["agent_name"] = target_agent
+        result.meta.update(agent_name=target_agent, step_id=step_id)
         output = result.output if isinstance(result.output, dict) else {}
         error = output.get("error")
         classification = {
             "supplemental_read_failed": "supplemental_read_failed",
             "worker_budget_timeout": "timeout",
+            "delegation_input_too_large": "validation",
         }.get(error if isinstance(error, str) else None, "delegate")
+        success = result.ok is True
+        failed = error if error == "delegation_input_too_large" else f"{mode}_failed:{target_agent}"
         return {
-            "status": "completed" if result.ok else "failed",
+            "status": "completed" if success else "failed",
             "output": output, "delegate_result": result, "output_ref": target_agent,
             "input_sources": sorted(scoped_outputs),
             "evidence": {"task_graph_step_id": step_id, f"{mode}_agent": target_agent,
                          "requested_delegate_agent": raw_target_agent, "parent_step_ids": sorted(parent_ids)},
-            "error": None if result.ok else f"{mode}_failed:{target_agent}",
-            "failure_classification": None if result.ok else classification,
+            "error": None if success else failed,
+            "failure_classification": None if success else classification,
         }
 
     async def _execute_analyze_node(
@@ -530,17 +560,20 @@ class NodeExecutor:
         direct_parent_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         target_agent = str(node.get("target_agent") or "").strip()
-        if target_agent:
-            handler = self._delegate_handlers.get(self._resolve_delegate_handler_key(target_agent))
-            if handler is not None:
-                return await self._execute_delegate_like_node(
-                    task=task,
-                    node=node,
-                    node_outputs=node_outputs,
-                    mode="analyze",
-                    direct_parent_ids=direct_parent_ids,
-                )
+        if target_agent and target_agent not in ("manager", "orchestrator"):
+            return await self._execute_delegate_like_node(
+                task=task,
+                node=node,
+                node_outputs=node_outputs,
+                mode="analyze",
+                direct_parent_ids=direct_parent_ids,
+            )
         instruction = str(node.get("instruction") or node.get("reason") or "\u6267\u884c\u5206\u6790").strip()
+        # Local synthesis must not smuggle unrelated branches into a later delegation.
+        parents = self._extract_direct_parent_ids(node, direct_parent_ids)
+        if isinstance(node.get("depends_on"), list):
+            parents.intersection_update(node["depends_on"])
+        node_outputs = {k: v for k, v in node_outputs.items() if k in parents}
         upstream_summaries: list[str] = []
         for step_id, payload in node_outputs.items():
             if not isinstance(payload, dict):

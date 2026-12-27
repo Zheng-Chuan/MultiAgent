@@ -20,7 +20,7 @@ def test_intent_agent_preserves_canonical_compound_intent_names() -> None:
     assert high_out["permission_requirements"]["requires_human_approval"] is True
 
 
-def test_node_executor_remaps_all_observed_drifted_delegate_names() -> None:
+def test_node_executor_does_not_infer_review_or_specialist_access() -> None:
     async def _dummy(**kwargs):
         return None
 
@@ -30,14 +30,11 @@ def test_node_executor_remaps_all_observed_drifted_delegate_names() -> None:
             "risk_analyst": _dummy,
         }
     )
-    assert executor._resolve_delegate_handler_key("critic") == "risk_analyst"
-    assert executor._resolve_delegate_handler_key("approval_coordinator_agent") == "risk_analyst"
-    assert executor._resolve_delegate_handler_key("analytical_agent") == "risk_analyst"
-    assert executor._resolve_delegate_handler_key("recovery_coordinator") == "system_engineer"
-    assert executor._resolve_delegate_handler_key("latency_analysis_agent") == "system_engineer"
-    # Existing contract: memory_agent & analysis_agent degrade instead of silent fallback
-    assert executor._resolve_delegate_handler_key("memory_agent") == "memory_agent"
-    assert executor._resolve_delegate_handler_key("analysis_agent") == "analysis_agent"
+    for unknown in (
+        "critic", "approval_coordinator_agent", "analytical_agent", "recovery_coordinator",
+        "latency_analysis_agent", "memory_agent", "analysis_agent",
+    ):
+        assert executor._resolve_delegate_handler_key(unknown) not in executor._delegate_handlers
 
 
 def test_node_executor_backfills_missing_tool_params_from_context_and_content() -> None:

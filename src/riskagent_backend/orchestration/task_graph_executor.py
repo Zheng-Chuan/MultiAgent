@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
 import time
 from ast import literal_eval
@@ -31,18 +30,6 @@ from riskagent_backend.proactive_agents import ProactiveAgentResult
 
 DelegateHandler = Callable[..., Awaitable[ProactiveAgentResult]]
 NodeLifecycleHandler = Callable[..., Awaitable[None]]
-
-logger = logging.getLogger(__name__)
-
-# 仅保留合法的历史角色别名,移除会静默回退到 risk_analyst 的别名
-# (analysis_agent / risk_assessment_agent / memory_agent 不应委托给 risk_analyst)
-_DELEGATE_TARGET_ALIASES = {
-    "engineer_agent": "system_engineer",
-    "system_engineer_agent": "system_engineer",
-    "orchestrator_agent": "orchestrator",
-    "critic_agent": "critic",
-    "manager_agent": "manager",
-}
 
 
 class TaskGraphExecutor:
@@ -64,11 +51,6 @@ class TaskGraphExecutor:
         self._max_graph_steps = max_graph_steps if isinstance(max_graph_steps, int) and max_graph_steps > 0 else None
         self._alert_host = alert_host
         self._node_executor = NodeExecutor(delegate_handlers=self._delegate_handlers, history=history, alert_host=alert_host)
-
-    @staticmethod
-    def _resolve_delegate_target(target_agent: str) -> str:
-        """兼容编排阶段产出的历史角色别名."""
-        return NodeExecutor.resolve_delegate_target(target_agent)
 
     async def execute(
         self,
@@ -102,7 +84,7 @@ class TaskGraphExecutor:
         completed = self._extract_completed_steps(prior_state)
         skipped = self._extract_skipped_steps(prior_state)
         node_outputs = self._extract_node_outputs(prior_state)
-        delegate_results = self._restore_delegate_results(prior_state)
+        by_step: dict[str, ProactiveAgentResult] = {}
         receipts = self._extract_receipts(prior_state)
         approval_records = self._extract_approval_records(prior_state)
         execution_trace = list(prior_state.get("trace", [])) if isinstance(prior_state.get("trace"), list) else []
@@ -169,6 +151,42 @@ class TaskGraphExecutor:
                     completed.discard(step_id)
                     skipped.discard(step_id)
                     node_statuses[step_id] = "pending"
+
+        # Restore only surviving steps. A role-wide cache may describe an invalidated
+        # descendant, a different graph, or just the last of several assignments.
+        completed.intersection_update(dependency_map)
+        node_outputs = {k: v for k, v in node_outputs.items() if k in completed}
+        prior_steps = {row.get("step_id"): row for row in execution_trace if isinstance(row, dict)}
+        for node in nodes:
+            sid = node["step_id"]
+            if sid not in completed or node["kind"] not in ("delegate", "analyze"):
+                continue
+            role = self._node_executor._resolve_delegate_handler_key(str(node.get("target_agent") or ""))
+            if node["kind"] == "analyze" and role in ("", "manager", "orchestrator"):
+                continue
+            output = node_outputs.get(sid)
+            previous = prior_steps.get(sid)
+            mismatched = previous and (
+                previous.get("target_agent") != role or previous.get("status") != "completed"
+                or previous.get("kind") != node["kind"]
+            )
+            if mismatched or role not in self._delegate_handlers or not NodeExecutor.valid_delegation(output):
+                status, failed_step_id = "failed", sid
+                errors.append("invalid_restored_delegation")
+                completed.discard(sid)
+                node_outputs.pop(sid, None)
+                node["status"] = "failed"
+                remaining.clear()
+                break
+            by_step[sid] = ProactiveAgentResult(
+                ok=True, output=output, meta={"agent_name": role, "step_id": sid, "resumed": True},
+            )
+
+        if len(dependency_map) != len(nodes):
+            # A repeated step ID would otherwise overwrite another worker's result.
+            status = "failed"
+            errors.append("invalid_graph_step_identity")
+            remaining.clear()
 
         # Direct executor calls (including resumes) can bypass the planner.
         # Reject the entire graph before a sibling with side effects can run.
@@ -295,7 +313,7 @@ class TaskGraphExecutor:
                         "kind": node.get("kind"),
                         "status": node_result["status"],
                         "target_agent": (
-                            self._resolve_delegate_target(str(node.get("target_agent") or ""))
+                            self._node_executor._resolve_delegate_handler_key(str(node.get("target_agent") or ""))
                             if node.get("kind") == "delegate"
                             else node.get("target_agent")
                         ),
@@ -325,7 +343,7 @@ class TaskGraphExecutor:
                     if isinstance(node_result.get("output"), dict):
                         node_outputs[step_id] = node_result["output"]
                     if isinstance(node_result.get("delegate_result"), ProactiveAgentResult):
-                        delegate_results[node_result["delegate_result"].meta["agent_name"]] = node_result["delegate_result"]
+                        by_step[step_id] = node_result["delegate_result"]
                     if isinstance(node_result.get("final_output"), dict):
                         final_output = node_result["final_output"]
                         if (self._alert_host is not None and node.get("kind") == "tool_call"
@@ -384,7 +402,12 @@ class TaskGraphExecutor:
         if status == "completed" and len(hosted_outcomes) == 1:
             final_output = hosted_outcomes[0]
         if not final_output:
-            final_output = self._build_fallback_final_output(task=task, delegate_results=delegate_results, receipts=receipts)
+            final_output = self._build_fallback_final_output(task=task, delegate_results=by_step, receipts=receipts)
+        if status != "completed" and "task_graph_completed" in final_output:
+            final_output = {**final_output, "task_graph_completed": False}
+            if status == "failed" and not final_output.get("sources"):
+                final_output["summary"] = "任务未完成，请核对失败步骤。"
+        delegate_results = self._by_role(by_step)
 
         # Keep the human summary short without losing verified read results.
         reads = []
@@ -467,19 +490,29 @@ class TaskGraphExecutor:
             return []
         return [dict(record) for record in raw if isinstance(record, dict)]
 
-    def _restore_delegate_results(self, state: dict[str, Any]) -> dict[str, ProactiveAgentResult]:
-        raw = state.get("delegate_outputs")
-        if not isinstance(raw, Mapping):
-            return {}
-        restored: dict[str, ProactiveAgentResult] = {}
-        for agent_name, payload in raw.items():
-            if isinstance(agent_name, str) and isinstance(payload, dict):
-                restored[agent_name] = ProactiveAgentResult(
-                    ok=True,
-                    output=dict(payload),
-                    meta={"agent_name": agent_name, "resumed": True},
-                )
-        return restored
+    @staticmethod
+    def _by_role(by_step: dict[str, ProactiveAgentResult]) -> dict[str, ProactiveAgentResult]:
+        """Preserve the role API, including all steps and model traces for repeated workers."""
+        groups: dict[str, dict[str, ProactiveAgentResult]] = {}
+        for step_id, result in by_step.items():
+            groups.setdefault(result.meta["agent_name"], {})[step_id] = result
+        roles = {}
+        for role, steps in groups.items():
+            if len(steps) == 1:
+                roles[role] = next(iter(steps.values()))
+                continue
+            field = "report" if role in ("risk_analyst", "analyst") else "summary"
+            combined = "\n".join(
+                f"{sid}: {r.output.get('report') or r.output.get('summary')}" for sid, r in steps.items()
+            )
+            roles[role] = ProactiveAgentResult(
+                ok=True, output={field: combined, "by_step": {sid: r.output for sid, r in steps.items()}},
+                meta={"agent_name": role, "step_ids": list(steps)},
+                react_steps=[s for r in steps.values() for s in r.react_steps],
+                llm_interactions=[i for r in steps.values() for i in r.llm_interactions],
+                bdi_state={sid: r.bdi_state for sid, r in steps.items()},
+            )
+        return roles
 
     def _build_node_statuses(
         self,

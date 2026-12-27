@@ -1,54 +1,17 @@
-# CI/CD Pipeline
+# MultiAgent 持续集成与发布
 
-[当前版本的架构变更、验证步骤与限制](releases/v0.17.0.md)
+[文档索引](README.md) · [工作流原件](../.github/workflows/ci.yml)
 
-把申请审批、批准后执行和恢复原单拆开。可信事件试验 12/12，原始任务仍为 33/45。
-
-本项目使用单文件 GitHub Actions workflow（[.github/workflows/ci.yml](../.github/workflows/ci.yml)），由两个串联 Job 组成：
-
-```text
-test (Unit Tests) ──> build-and-push (Build & Push Image to ghcr.io [+ 可选 kind 部署])
-```
-
-## 触发条件
-
-| 事件 | 执行 Job | 说明 |
+| 事件 | 单元测试 | 构建与推送镜像 |
 |---|---|---|
-| Pull Request → `main` | `test` | 运行全量单元测试套件（附带 `redis:7-alpine` service） |
-| Push → `main` | `test` → `build-and-push` | 单元测试全部通过后构建并推送 `linux/amd64` 镜像至 `ghcr.io` |
+| 向 `main` 提交拉取请求，或推送 `feat/risk-platform-*` 分支 | 运行 | 跳过 |
+| 推送 `main` 且提交信息含 `[no release]` | 运行 | 跳过 |
+| 推送 `main` 且提交信息非空、无跳过标记 | 运行 | 通过后发布提交标签和 `latest` |
+| 推送工作流匹配的版本标签 | 运行 | 通过后发布提交标签与版本标签，并校验摘要 |
 
----
+单测使用 Python 3.13 和 Redis 7。推理与嵌入端点指向本地不可用地址，避免把测试数据发送给外部模型。跨仓联调和开发集评测单独记录。
 
-## Job 明细
-
-### 1. `test` — 单元测试
-
-- **运行环境**：`ubuntu-latest` + Python 3.13
-- **依赖服务**：`redis:7-alpine`（`6379:6379`，配置 `redis-cli ping` 健康检查）
-- **环境变量**：
-  - `REDIS_URL=redis://localhost:6379/0`
-  - `LLM_API_KEY=ci-dummy-key`
-  - `LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1`
-  - `MYSQL_PASSWORD=""`
-- **执行命令**：`PYTHONPATH=src python -m pytest tests/unit/ -v --tb=short`（失败直接阻断下游镜像构建）
-
-### 2. `build-and-push` — 镜像构建与推送（`ghcr.io`）
-
-- **触发条件**：`needs: test`，且仅在 `push` 到 `refs/heads/main` 时执行
-- **镜像 Tag**：`ghcr.io/zheng-chuan/riskagent-backend:sha-<12位 SHA>` 与 `:latest`（`platforms: linux/amd64`，启用 `type=gha` 构建缓存）
-- **可选 `kind` 冒烟部署**：仅当 Repository Variable `DEPLOY_TARGET == 'kind'` 时执行：
-  1. 创建临时 `kind` 集群（`helm/kind-action@v1`）
-  2. 本地构建镜像并 `kind load docker-image`
-  3. 使用 `deploy/k8s/values-ci.yaml` 部署（`image.pullPolicy=Never`）并检查 `mcp-server` Pod 状态
-
----
-
-## `volc-ecs` 生产 k3s 交付说明
-
-- 带 `[no release]` 的合并只运行测试。正式版本标签推送指定版本及提交标签。其余普通 `main` 推送会更新 `ghcr.io/zheng-chuan/riskagent-backend:latest`。
-- 因 `volc-ecs` 节点直接拉取 `ghcr.io` 限速（实测约 17.9 KB/s），线上环境通常在 ECS 本机构建同款 `linux/amd64` 镜像导入 `k3s containerd`（配合 `deploy/k8s/values-k3s.yaml` 的 `IfNotPresent`）。
-
----
+镜像仓库为 `ghcr.io/zheng-chuan/riskagent-backend`，提交标签为 `sha-` 加前 12 位提交号。只有主分支的构建作业且 `DEPLOY_TARGET=kind` 时才会执行临时集群检查。运行单测无需 ECS。
 
 ## 本地复现与常用检查
 

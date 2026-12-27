@@ -2,6 +2,16 @@
 
 [项目首页](../README.md) · [v0.17.0 发布记录](releases/v0.17.0.md)
 
+## 能否宣告一笔告警已处理？
+
+先看[委托语义](delegation.md)，再看[申请、执行与恢复](exposure-recovery.md)。只有取得该动作的独立业务记录，才能按对应步骤报告完成。
+
+**第 34 轮后维护记录**　[三类角色](../src/riskagent_backend/proactive_agents/roles.py)共用单次调用记录和令牌上限。失败详情、各角色输出与调用参数分别核对。
+
+本地定向检查前后均为 78 项通过。按用例逐项核对，结果相同。[控制面回归](../tests/unit/test_control_plane_slimming_and_eval_hygiene.py) · [通知权限](../tests/unit/test_review_request.py)。本次未重测开发集。
+
+## 专题指南
+
 - [启动、配置与服务接口](running.md)
 - [工作流、工具与受信工单](execution.md)
 - [早期评测记录](baselines.md)

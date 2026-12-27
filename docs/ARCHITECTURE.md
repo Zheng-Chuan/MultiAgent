@@ -1,10 +1,10 @@
 # MultiAgent 系统架构
 
-[当前版本的架构变更、验证步骤与限制](releases/v0.17.0.md)
+[维护索引](README.md) · [历史发布 v0.17.0](releases/v0.17.0.md)
 
-把申请审批、批准后执行和恢复原单拆开。可信事件试验 12/12，原始任务仍为 33/45。
+普通请求从[服务端](../src/riskagent_backend/server.py)进入[工作流分派](../src/riskagent_backend/orchestration/backend_workflow.py)。受信告警走原工单办理流程。单轮意图、编排和评审保留各自的提示与输出规范，共用[调用记录](../src/riskagent_backend/proactive_agents/roles.py)。
 
-本文档说明 `MultiAgent` 当前真实运行的系统结构、模块职责与运行边界，所有路径、类名、标志位与端口均与 `src/` 及部署配置一致。
+[对冲调查、事件等待与复核通知](hedge-review.md)是供宿主装配的组件。默认服务没有贯通这几个阶段。问答不能写通知，宿主必须独立确认。
 
 > **架构基线**：
 > - **编排内核**：自研轻量 `TaskGraph` DAG 状态机（**不使用 LangGraph**）。
@@ -196,7 +196,7 @@
 - **核心服务 Pod**：`mcp-server`（FastAPI/FastMCP，端口 `8000`，`replicas: 1`）、`mysql-0`（MySQL 8.0，10Gi PVC）、`redis-0`（Redis 7-alpine，2Gi PVC）。
 - **向量存储**：在 `values-k3s.yaml` 中关闭独立 Chroma StatefulSet（`chroma.enabled=false`），改为 `mcp-server` 挂载本地 2Gi PVC（`/app/data/chroma`）直接持久化 Chroma 索引，节省容器内存与网络开销。
 - **网关与前端联调**：由 Traefik Ingress 接入（配置限流与 BasicAuth），前端独立仓库 `RiskAgent-FrontEnd` 通过 Nginx 反向代理 `/api/*` 并注入后端 Bearer Token。
-- **镜像交付**：CI（`.github/workflows/ci.yml`）在单测通过后推送镜像至 `ghcr.io`；在拉取受限环境可通过本机构建 `linux/amd64` 镜像导入 `k3s containerd`（`imagePullPolicy: IfNotPresent`）。
+- **镜像交付**　[工作流触发规则](ci-cd.md)区分开发分支检查、主分支和版本标签。
 
 ## 单笔绝对 Delta 告警的可信输入
 

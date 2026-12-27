@@ -43,9 +43,8 @@ PYTHONPATH=src .venv/bin/python -m pytest tests/unit/ -q
 # 启动本地 Docker 依赖与后端
 make up
 
-# 统一评测与回放 CLI
-PYTHONPATH=src .venv/bin/python -m eval.cli run --category all --output results/run.json
-PYTHONPATH=src .venv/bin/python -m riskagent_backend.cli.replay <run_id>
+# 回放本地已有轨迹，先设置 RUN_ID
+PYTHONPATH=src .venv/bin/python -m riskagent_backend.cli.replay "$RUN_ID"
 ```
 
 ### 3. 测试与 HTTP 接口概览

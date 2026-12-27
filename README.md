@@ -8,6 +8,8 @@
 
 [对冲后的超限复核](docs/hedge-review.md) 把收盘初报、正式更正和最新观察分开处理。若最后一份限额内的截面早于对冲成交，系统只报告该时点的观察，仍要求核实处置效果，不会据此自动销警。
 
+[按工单用途选择知识来源](docs/hedge-review.md#read-by-purpose) 提供只读宿主接口。看已核准结论只读缓存，追查原因时再取原文定位、关系边和 Wiki 引用。分派、四路发布状态和风险截面都要复核。
+
 **v0.17.0**　把申请审批、批准后执行和恢复原单拆开。可信事件试验 12/12，原始任务仍为 33/45。
 
 本仓库负责多智能体任务、工具、审批和恢复。任务执行界面与其他四个项目的前端统一在 [RiskAgent-FrontEnd](https://github.com/Zheng-Chuan/RiskAgent-FrontEnd) 维护。Python 包名 `riskagent_backend` 和现有服务接口继续兼容。

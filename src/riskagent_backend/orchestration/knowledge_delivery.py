@@ -2,6 +2,9 @@
 
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import dataclass
+import hashlib
+import json
 import re
 import sqlite3
 
@@ -10,6 +13,15 @@ from riskagent_backend.services.alert_preflight import fingerprint
 from .hedge_review import HedgeAssignment, _authorized
 
 _KINDS = ("vector", "graph", "wiki", "cache")
+_ROUTES = {
+    "summary": ("cache",),
+    "evidence": ("vector",),
+    "relationship": ("graph",),
+    "explanation": ("wiki", "graph"),
+    "investigation": ("vector", "graph", "wiki"),
+    "audit": _KINDS,
+}
+_SOURCE = re.compile(r"correction-[0-9a-f]{64}\.csv")
 _SCOPE = ("case_id", "desk", "book", "security_id", "currency")
 _FIELDS = {
     *_SCOPE,
@@ -27,7 +39,7 @@ def _cache(doc, row):
     """Only the reviewed driver can become answer text. Never cache authority."""
     if (
         type(doc) is not str
-        or not re.fullmatch(r"correction-[0-9a-f]{64}\.csv", doc)
+        or not _SOURCE.fullmatch(doc)
         or type(row) is not dict
         or row.keys() != _FIELDS
         or not all(
@@ -85,6 +97,7 @@ def read_cache(view, pin):
         or record["publisher"] != pin["publisher"]
         or record["index"] != expected
         or view.current(record) is not True
+        or view.reader != pin["reader"]
     ):
         raise PermissionError("stale or conflicting cache")
     return dict(pin, kind="cache")
@@ -97,23 +110,136 @@ def deliver_correction(
     readers: dict[str, Callable[[dict], dict]],
 ) -> dict:
     """Use a fresh RiskData pin. A partial refresh never yields a partial answer."""
+    return _deliver(resolve, current, readers)
+
+
+@dataclass(frozen=True)
+class CorrectionRequest:
+    """Read-only deliverable bound to one assignment by the authenticated host."""
+
+    document: str
+    purpose: str
+
+
+def deliver_assigned(
+    *,
+    resolve: Callable[[], HedgeAssignment | None],
+    request_for: Callable[[HedgeAssignment], CorrectionRequest | None],
+    ready: Callable[..., dict],
+    readers: dict[str, Callable[[dict], dict]],
+    pipeline: str,
+    require_all: bool = False,
+) -> dict:
+    """Bind RiskData.ready and a trusted work order. Never expose policy to a prompt."""
+    if (
+        not callable(request_for)
+        or type(pipeline) is not str
+        or not pipeline.strip()
+        or type(require_all) is not bool
+    ):
+        return dict(status="blocked", read_only=True)
+    return _deliver(
+        resolve,
+        ready,
+        readers,
+        request_for=request_for,
+        pipeline=pipeline,
+        require_all=require_all,
+    )
+
+
+def _ordered(request_for, grant):
+    order = request_for(grant)
+    if (
+        type(order) is not CorrectionRequest
+        or type(order.document) is not str
+        or not _SOURCE.fullmatch(order.document)
+        or type(order.purpose) is not str
+        or order.purpose not in _ROUTES
+    ):
+        raise PermissionError("unknown investigation request")
+    return order
+
+
+def _evidence(pin, kind):
+    """Check each reader's actual deliverable against the same approved release."""
+    doc, row = pin["source"], pin["row"]
+    if kind == "wiki":
+        body = json.dumps(
+            row, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        return dict(summary=_LABELS[row["object"]], chunk_id=f"{doc}.{digest}::chunk_0")
+    chunk_id = f"{doc}::row_0"
+    if kind == "graph":
+        return dict(
+            subject=row["subject"],
+            relation=row["relation"],
+            target=row["object"],
+            chunk_id=chunk_id,
+        )
+    if kind == "vector":
+        return dict(
+            chunk_id=chunk_id,
+            evidence_hash=row["evidence_hash"],
+            driver=row["object"],
+        )
+    raise ValueError("unrecognized evidence kind")
+
+
+def _deliver(
+    resolve,
+    current,
+    readers,
+    *,
+    request_for=None,
+    pipeline=None,
+    require_all=False,
+):
     denied = dict(status="blocked", read_only=True)
     try:
         grant = resolve()
-        if (
-            not _authorized(grant)
-            or type(readers) is not dict
-            or readers.keys() != set(_KINDS)
-        ):
+        routed = request_for is not None
+        if not _authorized(grant) or (routed and grant.order.step_id != "investigate"):
             return denied
-        bound = readers.copy()
-        if len({id(f) for f in bound.values()}) != len(_KINDS):
+        if routed:
+            order = _ordered(request_for, grant)
+
+            def lookup():
+                basis = (
+                    "publisher",
+                    "case_id",
+                    "synthetic",
+                    "original_id",
+                    "cutoff",
+                    "order_id",
+                )
+                return current(
+                    order.document,
+                    grant.order.subject,
+                    as_of=grant.as_of,
+                    pipeline=pipeline,
+                    assignment={k: getattr(grant, k) for k in basis},
+                )
+
+            required = _ROUTES[order.purpose]
+        else:
+            # Only the original four-way API accepts receipts without evidence.
+            lookup = current
+            required = _KINDS
+        paths = _KINDS if require_all else required
+        if type(readers) is not dict or not readers.keys() <= set(_KINDS):
             return denied
-        pin = deepcopy(current())
+        bound = {kind: readers[kind] for kind in paths}
+        if len({id(f) for f in bound.values() if callable(f)}) != len(paths):
+            return denied
+
+        pin = deepcopy(lookup())
         expected = _expected(pin)
         row = pin["row"]
         if (
-            pin["reader"] != grant.order.subject
+            (routed and pin["source"] != order.document)
+            or pin["reader"] != grant.order.subject
             or row["business_date"] != grant.order.business_date
             or any(row[k] != getattr(grant, k) for k in _SCOPE)
         ):
@@ -121,23 +247,41 @@ def deliver_correction(
 
         def still_assigned():
             active = resolve()
-            return _authorized(active) and active == grant
+            return (
+                _authorized(active)
+                and active == grant
+                and (not routed or _ordered(request_for, active) == order)
+            )
 
         original = fingerprint(pin)
-        for kind in _KINDS:
+        evidence = {}
+        for kind in paths:
             if not still_assigned():
                 return denied
             request = deepcopy(pin)
             claim = bound[kind](request)
+            receipt = dict(pin, kind=kind)
+            if routed and kind != "cache":
+                receipt["evidence"] = _evidence(pin, kind)
             if fingerprint(request) != original or fingerprint(claim) != fingerprint(
-                dict(pin, kind=kind)
+                receipt
             ):
                 return denied
-        if fingerprint(current()) != original or not still_assigned():
+            if "evidence" in receipt:
+                evidence[kind] = deepcopy(claim["evidence"])
+            # Never continue an investigation after a mid-read correction.
+            if (routed or kind == paths[-1]) and fingerprint(lookup()) != original:
+                return denied
+        if not still_assigned():
             return denied
-        return dict(
+        result = dict(
             status="delivered", pin=pin, answer=expected["answer"], read_only=True
         )
+        if routed:
+            # The all-read control validates extra paths without disclosing extra facts.
+            result["sources"] = list(required)
+            result["evidence"] = {k: evidence[k] for k in required if k != "cache"}
+        return result
     except (
         ValueError,
         TypeError,

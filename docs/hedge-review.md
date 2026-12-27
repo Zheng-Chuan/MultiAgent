@@ -150,3 +150,43 @@ result = deliver_correction(
 3. 交付前再查一次最新发布和当前分派。`delivered` 返回带 `[correction]` 引用的确定性说明与对应 `pin`。它只能说明此次核准的超限原因，没有销警、执行或派发权限。
 
 四路可以分别更新。任一路尚未追上时暂停该回答，因此可能短时不可用。这里保证的是读取时的一致性检查，不提供跨库原子写入，也不能追回已经交给客户端的旧回复。验证见 `tests/unit/test_knowledge_delivery.py`。
+
+<a id="read-by-purpose"></a>
+## 已经复核过的结论，什么时候要重新查证？
+
+交易台只想看更正后的原因，已获准且版本一致的缓存足以回答。分析师需要复核推理链时，还要拿到原行位置、关系方向和 Wiki 引用。两者都须确认这条结论对应的风险报告仍是该工单在观察时点的有效报告。
+
+宿主对 `investigate` 步骤调用 `deliver_assigned`。它从可信工单服务读取 `CorrectionRequest(document, purpose)`。用途是工单约定的交付物，聊天文字和模型建议不能选择读者、索引或权限。服务端根据用途决定查询顺序。
+
+| 工单用途 | 实际读取顺序 | 结论之外需核实的内容 |
+|---|---|---|
+| `summary` 查看结论 | 缓存 | 已核准的单行事实及其固定回答 |
+| `evidence` 定位原件 | 向量 | 原行位置、证据摘要和归因 |
+| `relationship` 确认关系 | 图谱 | 关系方向、两端实体和原行位置 |
+| `explanation` 查看解释 | Wiki → 图谱 | 有引用的摘要与对应的有向关系 |
+| `investigation` 复核归因 | 向量 → 图谱 → Wiki | 以上三类证据 |
+| `audit` 核对全部副本 | 向量 → 图谱 → Wiki → 缓存 | 三类证据与缓存回答一致 |
+
+```python
+from functools import partial
+from corrections import ready
+from riskagent_backend.orchestration.knowledge_delivery import deliver_assigned
+
+result = deliver_assigned(
+    resolve=resolve_assignment,
+    request_for=lookup_authenticated_request,
+    ready=partial(ready, registry),
+    pipeline="r32-v1",
+    readers={
+        "cache": partial(read_cache, cache_view),
+        "vector": read_vector_evidence_for_actor,
+        "graph": read_graph_evidence_for_actor,
+        "wiki": read_wiki_evidence_for_actor,
+    },
+)
+```
+
+- 读者和处理版本由宿主在请求期间固定。向量、关系和页面分别绑定 `read_vector_evidence`、`read_graph_evidence`、`read_wiki_evidence`。宿主按分派传递身份、观察时间、台账发布方、工单号、模拟标记、初报、截止时间和交易委托号。RiskData 的 `ready` 同时校验原件、权限、报告截面和四路发布记录。旧的 `current` 缺少这些检查，不能替用。
+- 读第一路前和每次读取后都核对发布记录，每次读取前及交付前重查分派和工单用途。发现撤权、改派、换版、证据缺失或冲突即停止，返回 `blocked` 和只读标志，不回退到其他来源。所需数据源失联时同样停止。未选中的服务不参与在线读取，它的发布记录仍须通过。
+- `delivered` 仅代表交付了只读核查结果。宿主可从 `sources` 查看本次工单要求的来源，从 `evidence` 取得已验证的必要证据。不会改变风险状态或触发交易、审批、销警。调用方只可向获准读者展示结果。
+- 测试时服务端可设置 `require_all=True`，按审计顺序核实四路，但只交付原用途所需材料。对照时单独统计实际调用次数，不能把返回的来源列表长度当作调用次数。发布记录不保证每个外部服务此刻在线，跨系统也没有原子事务保证。

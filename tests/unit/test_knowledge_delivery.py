@@ -2,12 +2,16 @@
 
 from copy import deepcopy
 from dataclasses import replace
-from unittest.mock import Mock
+import hashlib
+import json
+from unittest.mock import Mock, call
 
 import pytest
 
 from riskagent_backend.orchestration.knowledge_delivery import (
+    CorrectionRequest,
     build_cache,
+    deliver_assigned,
     deliver_correction,
     read_cache,
 )
@@ -284,3 +288,325 @@ def test_multiline_snapshot_cannot_insert_a_conclusion(args, pin):
     pin["row"]["snapshot_id"] = "s3\n已销警。"
     assert deliver_correction(**args) == BLOCKED
     args["readers"]["vector"].assert_not_called()
+
+
+@pytest.fixture
+def proof(pin):
+    doc = pin["source"]
+    row = json.dumps(
+        pin["row"], ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    )
+    digest = hashlib.sha256(row.encode()).hexdigest()
+    return {
+        "vector": dict(
+            chunk_id=doc + "::row_0", evidence_hash="e" * 64, driver="valuation"
+        ),
+        "graph": dict(
+            subject="hc-aa",
+            relation="adverse_driver",
+            target="valuation",
+            chunk_id=doc + "::row_0",
+        ),
+        "wiki": dict(summary="其他持仓重估", chunk_id=f"{doc}.{digest}::chunk_0"),
+    }
+
+
+@pytest.fixture
+def investigation(args, grant):
+    active = replace(grant, order=replace(grant.order, step_id="investigate"))
+    args["resolve"].return_value = active
+    return active
+
+
+@pytest.fixture
+def assigned(args, pin, proof, investigation):
+    for kind in proof:
+        args["readers"][kind].side_effect = lambda req, k=kind: dict(
+            req, kind=k, evidence=proof[k]
+        )
+    return dict(
+        resolve=args["resolve"],
+        request_for=Mock(
+            return_value=CorrectionRequest(pin["source"], "investigation")
+        ),
+        ready=args["current"],
+        pipeline="review-v1",
+        readers=args["readers"],
+    )
+
+
+@pytest.mark.parametrize(
+    "purpose,paths",
+    [
+        ("summary", ["cache"]),
+        ("evidence", ["vector"]),
+        ("relationship", ["graph"]),
+        ("explanation", ["wiki", "graph"]),
+        ("investigation", ["vector", "graph", "wiki"]),
+        ("audit", list(KINDS)),
+    ],
+)
+def test_bound_reads_and_all_path_control_return_exact_same_artifacts(
+    assigned,
+    proof,
+    purpose,
+    paths,
+    pin,
+    grant,
+    view,
+):
+    assigned["request_for"].return_value = CorrectionRequest(pin["source"], purpose)
+    trace = Mock()
+    for kind, read in assigned["readers"].items():
+        trace.attach_mock(read, kind)
+    request = call(
+        pin["source"],
+        grant.order.subject,
+        as_of=grant.as_of,
+        pipeline="review-v1",
+        assignment=dict(
+            publisher=grant.publisher,
+            case_id=grant.case_id,
+            synthetic=grant.synthetic,
+            original_id=grant.original_id,
+            cutoff=grant.cutoff,
+            order_id=grant.order_id,
+        ),
+    )
+    expected = dict(
+        status="delivered",
+        read_only=True,
+        pin=pin,
+        answer=view.read.return_value["index"]["answer"],
+        sources=paths,
+        evidence={k: proof[k] for k in paths if k != "cache"},
+    )
+    for require_all, executed in [(False, paths), (True, list(KINDS))]:
+        trace.reset_mock()
+        assigned["ready"].reset_mock()
+        assert deliver_assigned(**assigned, require_all=require_all) == expected
+        assert trace.mock_calls == [getattr(call, k)(pin) for k in executed]
+        assert assigned["ready"].call_args_list == [request] * (len(executed) + 1)
+
+
+@pytest.mark.parametrize(
+    "purpose",
+    [
+        None,
+        ["graph"],
+        " Summary ",
+        "graph",
+        "execute",
+        "summary\nclose",
+        "audit+write",
+    ],
+)
+def test_untrusted_or_ambiguous_purpose_never_falls_back_to_a_read(
+    assigned, pin, purpose
+):
+    assigned["request_for"].return_value = CorrectionRequest(pin["source"], purpose)
+    assert deliver_assigned(**assigned, require_all=True) == BLOCKED
+    assigned["ready"].assert_not_called()
+    for read in assigned["readers"].values():
+        read.assert_not_called()
+
+
+def test_no_grant_no_lookup(assigned):
+    assigned["resolve"].return_value = None
+    assert deliver_assigned(**assigned) == BLOCKED
+    assigned["request_for"].assert_not_called()
+    assigned["ready"].assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"request_for": None},
+        {"request_for": lambda _: {"purpose": "summary"}},
+        {"request_for": lambda _: CorrectionRequest("foreign.csv", "summary")},
+        {"pipeline": ""},
+        {"pipeline": None},
+        {"require_all": 1},
+    ],
+)
+def test_unbound_policy_fails_before_catalog(assigned, patch):
+    assert deliver_assigned(**dict(assigned, **patch)) == BLOCKED
+    assigned["ready"].assert_not_called()
+
+
+def test_plain_release_without_pipeline_receipts_is_not_ready(assigned, pin):
+    def legacy_current(doc, actor, *, as_of):
+        return pin
+
+    assigned["ready"] = legacy_current
+    assert deliver_assigned(**assigned) == BLOCKED
+    assigned["readers"]["vector"].assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["source", "reader", "desk", "business_date", "book"])
+def test_document_and_live_scope_checked_before_first_read(assigned, pin, field):
+    target = pin if field in pin else pin["row"]
+    target[field] = (
+        "correction-" + "7" * 64 + ".csv" if field == "source" else "someone-else"
+    )
+    assert deliver_assigned(**assigned) == BLOCKED
+    assigned["readers"]["vector"].assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kind,field",
+    [
+        ("vector", "driver"),
+        ("vector", "evidence_hash"),
+        ("vector", "chunk_id"),
+        ("graph", "subject"),
+        ("graph", "relation"),
+        ("graph", "target"),
+        ("graph", "chunk_id"),
+        ("wiki", "summary"),
+        ("wiki", "chunk_id"),
+        ("wiki", "close_alert"),
+    ],
+)
+def test_reader_must_prove_every_requested_artifact(assigned, proof, kind, field):
+    proof[kind][field] = "invalid"
+    assert deliver_assigned(**assigned) == BLOCKED
+    if kind != "wiki":
+        assigned["readers"]["wiki"].assert_not_called()
+    assigned["readers"]["cache"].assert_not_called()
+
+
+def test_legacy_receipts_alone_cannot_satisfy_evidence_request(assigned):
+    read = assigned["readers"]["vector"]
+    read.side_effect = lambda req: dict(req, kind="vector")
+    assert deliver_assigned(**assigned) == BLOCKED
+    read.assert_called_once()
+
+
+def test_only_bound_readers_run_and_no_fallback_on_evidence_failure(
+    assigned, pin, proof
+):
+    readers = assigned["readers"]
+    assigned["request_for"].return_value = CorrectionRequest(
+        pin["source"], "relationship"
+    )
+    subset = dict(assigned, readers={"graph": readers["graph"]})
+    assert deliver_assigned(**subset)["evidence"] == {"graph": proof["graph"]}
+    assigned["request_for"].return_value = CorrectionRequest(pin["source"], "evidence")
+    readers["vector"].side_effect = TimeoutError
+    assert deliver_assigned(**assigned) == BLOCKED
+    readers["graph"].assert_called_once()
+    readers["wiki"].assert_not_called()
+    readers["cache"].assert_not_called()
+
+
+def test_unneeded_failing_service_is_never_called_and_control_still_checks_it(
+    assigned, pin
+):
+    assigned["request_for"].return_value = CorrectionRequest(pin["source"], "summary")
+    assigned["readers"]["graph"].side_effect = PermissionError
+    assert deliver_assigned(**assigned)["sources"] == ["cache"]
+    assigned["readers"]["graph"].assert_not_called()
+    assert deliver_assigned(**assigned, require_all=True) == BLOCKED
+
+
+@pytest.mark.parametrize(
+    "change", ["revision", "purpose", "reassign", "withdraw", "republish"]
+)
+def test_boundary_change_prevents_next_reader_and_no_partial_output(
+    assigned, pin, investigation, change
+):
+    grant = investigation
+    read = assigned["readers"]["vector"]
+    original = read.side_effect
+
+    def revise(req):
+        if change == "revision":
+            assigned["resolve"].return_value = replace(grant, revision="scope-3")
+        elif change == "purpose":
+            assigned["request_for"].return_value = CorrectionRequest(
+                pin["source"], "audit"
+            )
+        elif change == "reassign":
+            assigned["resolve"].return_value = replace(
+                grant, order=replace(grant.order, task_id="other")
+            )
+        elif change == "withdraw":
+            assigned["ready"].side_effect = PermissionError
+        else:
+            pin["document_version"] += 1
+        return original(req)
+
+    read.side_effect = revise
+    assert deliver_assigned(**assigned) == BLOCKED
+    assigned["readers"]["graph"].assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["grant", "order", "ready"])
+def test_single_cache_path_cannot_skip_delivery_barrier(assigned, pin, change):
+    assigned["request_for"].return_value = CorrectionRequest(pin["source"], "summary")
+
+    def revoke(req):
+        if change == "grant":
+            assigned["resolve"].return_value = None
+        elif change == "order":
+            assigned["request_for"].return_value = None
+        else:
+            assigned["ready"].side_effect = PermissionError
+        return dict(req, kind="cache")
+
+    assigned["readers"]["cache"].side_effect = revoke
+    assert deliver_assigned(**assigned) == BLOCKED
+
+
+@pytest.mark.parametrize("step", ["approve", "execute", "cancel", "approved", "check"])
+def test_summary_cannot_repurpose_another_step(assigned, investigation, pin, step):
+    assigned["resolve"].return_value = replace(
+        investigation, order=replace(investigation.order, step_id=step)
+    )
+    assigned["request_for"].return_value = CorrectionRequest(pin["source"], "summary")
+    assert deliver_assigned(**assigned) == BLOCKED
+    assigned["request_for"].assert_not_called()
+    assigned["ready"].assert_not_called()
+    assigned["readers"]["cache"].assert_not_called()
+
+
+@pytest.mark.parametrize("bad", [None, "missing", "duplicate"])
+def test_required_reader_set_is_checked_before_any_data_access(assigned, bad):
+    readers = assigned["readers"]
+    if bad == "missing":
+        del readers["wiki"]
+    else:
+        readers["wiki"] = readers["graph"] if bad == "duplicate" else bad
+    assert deliver_assigned(**assigned) == BLOCKED
+    assigned["ready"].assert_not_called()
+    readers["vector"].assert_not_called()
+
+
+def test_cache_reader_cannot_change_during_version_check(view, pin):
+    def swap(record):
+        view.reader = "someone-else"
+        return True
+
+    view.current.side_effect = swap
+    with pytest.raises(PermissionError):
+        read_cache(view, pin)
+
+
+def test_ledger_binding_is_taken_from_authenticated_order_each_time(
+    assigned, pin, investigation
+):
+    assigned["resolve"].return_value = replace(
+        investigation, synthetic=False, order_id="trade-8"
+    )
+    assigned["request_for"].return_value = CorrectionRequest(pin["source"], "summary")
+
+    def ready(document, reader, *, as_of, pipeline, assignment):
+        assert assignment["synthetic"] is False
+        assert assignment["order_id"] == "trade-8"
+        assignment.clear()
+        return pin
+
+    assigned["ready"].side_effect = ready
+    assert deliver_assigned(**assigned)["sources"] == ["cache"]
+    assert assigned["ready"].call_count == 2

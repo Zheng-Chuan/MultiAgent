@@ -21,6 +21,7 @@ from riskagent_backend.prompts.agent_prompts.intent_agent_prompt import CANONICA
 from riskagent_backend.services.alert_goal import instruction_for
 from riskagent_backend.proactive_agents.base import (
     BaseProactiveAgent,
+    _effective_step_max_tokens as _effective_role_max_tokens,
     ProactiveAgentResult,
 )
 from riskagent_backend.governance.versions import (
@@ -107,16 +108,52 @@ def _use_control_plane_react() -> bool:
     }
 
 
-def _effective_role_max_tokens(default_tokens: int) -> int:
-    raw = os.getenv("RISKAGENT_JSON_STEP_MAX_TOKENS", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val > 0:
-                return max(default_tokens, val)
-        except ValueError:
-            pass
-    return default_tokens
+def _single_shot_success(
+    agent: BaseProactiveAgent, prompt: str, output: dict[str, Any], result: Any, latency_ms: int
+) -> ProactiveAgentResult:
+    """Record the role's normalized response and actual token usage."""
+    usage = result.usage if isinstance(result.usage, dict) else {}
+    tokens_used = int(usage.get("total_tokens") or 0)
+    agent.record_llm_interaction(
+        interaction_type="single_shot",
+        system_prompt=agent._system_prompt,
+        user_prompt=prompt,
+        raw_response=json.dumps(output, ensure_ascii=False),
+        parsed_output=output,
+        latency_ms=latency_ms,
+        tokens_used=tokens_used,
+        model=agent._model or "",
+        success=True,
+    )
+    return ProactiveAgentResult(
+        ok=True,
+        output=output,
+        bdi_state=agent.get_bdi_state(),
+        llm_interactions=agent.get_llm_interactions(),
+    )
+
+
+def _single_shot_failure(
+    agent: BaseProactiveAgent, prompt: str, exc: Exception, start_time: float
+) -> ProactiveAgentResult:
+    latency_ms = int((time.time() - start_time) * 1000)
+    agent.record_llm_interaction(
+        interaction_type="single_shot",
+        system_prompt=agent._system_prompt,
+        user_prompt=prompt,
+        raw_response="",
+        parsed_output={},
+        latency_ms=latency_ms,
+        model=agent._model or "",
+        success=False,
+        error=str(exc),
+    )
+    return ProactiveAgentResult(
+        ok=False,
+        output={"error": str(exc)},
+        bdi_state=agent.get_bdi_state(),
+        llm_interactions=agent.get_llm_interactions(),
+    )
 
 
 class ProactiveIntentAgent(BaseProactiveAgent):
@@ -217,44 +254,9 @@ class ProactiveIntentAgent(BaseProactiveAgent):
             output = self._convert_to_standard_format(
                 result.output if isinstance(result.output, dict) else {}, task_type=task_type, instruction=content
             )
-            usage = result.usage if isinstance(result.usage, dict) else {}
-            tokens_used = int(usage.get("total_tokens") or 0)
-            self.record_llm_interaction(
-                interaction_type="single_shot",
-                system_prompt=self._system_prompt,
-                user_prompt=prompt,
-                raw_response=json.dumps(output, ensure_ascii=False),
-                parsed_output=output,
-                latency_ms=latency_ms,
-                tokens_used=tokens_used,
-                model=self._model or "",
-                success=True,
-            )
-            return ProactiveAgentResult(
-                ok=True,
-                output=output,
-                bdi_state=self.get_bdi_state(),
-                llm_interactions=self.get_llm_interactions(),
-            )
+            return _single_shot_success(self, prompt, output, result, latency_ms)
         except Exception as exc:
-            latency_ms = int((time.time() - start_time) * 1000)
-            self.record_llm_interaction(
-                interaction_type="single_shot",
-                system_prompt=self._system_prompt,
-                user_prompt=prompt,
-                raw_response="",
-                parsed_output={},
-                latency_ms=latency_ms,
-                model=self._model or "",
-                success=False,
-                error=str(exc),
-            )
-            return ProactiveAgentResult(
-                ok=False,
-                output={"error": str(exc)},
-                bdi_state=self.get_bdi_state(),
-                llm_interactions=self.get_llm_interactions(),
-            )
+            return _single_shot_failure(self, prompt, exc, start_time)
 
     async def _generate_final_answer(self, task: dict[str, Any], history: list) -> dict[str, Any]:
         """生成意图识别结果(简化格式)."""
@@ -512,44 +514,9 @@ Every step needs kind, step_id and a short reason. For evidence-based analysis l
                     summarized_context.get("host_alert"),
                 )
             )
-            usage = result.usage if isinstance(result.usage, dict) else {}
-            tokens_used = int(usage.get("total_tokens") or 0)
-            self.record_llm_interaction(
-                interaction_type="single_shot",
-                system_prompt=self._system_prompt,
-                user_prompt=prompt,
-                raw_response=json.dumps(output, ensure_ascii=False),
-                parsed_output=output,
-                latency_ms=latency_ms,
-                tokens_used=tokens_used,
-                model=self._model or "",
-                success=True,
-            )
-            return ProactiveAgentResult(
-                ok=True,
-                output=output,
-                bdi_state=self.get_bdi_state(),
-                llm_interactions=self.get_llm_interactions(),
-            )
+            return _single_shot_success(self, prompt, output, result, latency_ms)
         except Exception as exc:
-            latency_ms = int((time.time() - start_time) * 1000)
-            self.record_llm_interaction(
-                interaction_type="single_shot",
-                system_prompt=self._system_prompt,
-                user_prompt=prompt,
-                raw_response="",
-                parsed_output={},
-                latency_ms=latency_ms,
-                model=self._model or "",
-                success=False,
-                error=str(exc),
-            )
-            return ProactiveAgentResult(
-                ok=False,
-                output={"error": str(exc)},
-                bdi_state=self.get_bdi_state(),
-                llm_interactions=self.get_llm_interactions(),
-            )
+            return _single_shot_failure(self, prompt, exc, start_time)
 
     async def _generate_final_answer(self, task: dict[str, Any], history: list) -> dict[str, Any]:
         """生成编排计划."""
@@ -727,44 +694,9 @@ Return concise JSON per system schema. Cite each issue once.
             output = normalize_critic_review(
                 result.output if isinstance(result.output, dict) else {}
             )
-            usage = result.usage if isinstance(result.usage, dict) else {}
-            tokens_used = int(usage.get("total_tokens") or 0)
-            self.record_llm_interaction(
-                interaction_type="single_shot",
-                system_prompt=self._system_prompt,
-                user_prompt=prompt,
-                raw_response=json.dumps(output, ensure_ascii=False),
-                parsed_output=output,
-                latency_ms=latency_ms,
-                tokens_used=tokens_used,
-                model=self._model or "",
-                success=True,
-            )
-            return ProactiveAgentResult(
-                ok=True,
-                output=output,
-                bdi_state=self.get_bdi_state(),
-                llm_interactions=self.get_llm_interactions(),
-            )
+            return _single_shot_success(self, prompt, output, result, latency_ms)
         except Exception as exc:
-            latency_ms = int((time.time() - start_time) * 1000)
-            self.record_llm_interaction(
-                interaction_type="single_shot",
-                system_prompt=self._system_prompt,
-                user_prompt=prompt,
-                raw_response="",
-                parsed_output={},
-                latency_ms=latency_ms,
-                model=self._model or "",
-                success=False,
-                error=str(exc),
-            )
-            return ProactiveAgentResult(
-                ok=False,
-                output={"error": str(exc)},
-                bdi_state=self.get_bdi_state(),
-                llm_interactions=self.get_llm_interactions(),
-            )
+            return _single_shot_failure(self, prompt, exc, start_time)
 
     def _build_execution_review(
         self,

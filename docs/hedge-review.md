@@ -88,3 +88,29 @@ review = review_hedge(resolve=load_current_assignment, read=bound_hedge_source)
 `blocked` 是对当前调用的拒绝，不覆盖原有工单，也不能推断先前操作未执行。撤权后权限代次变化，原工单不能凭旧授权续办。先提交后撤权的待办保留，须由获准人员核查。
 
 一次核查止于一份确认报告或一次超时转交。后续独立风险事件使用新的受信任务或步骤。生产跨服务恰好一次交付、服务启动时的批量调度和外部审批系统均不在本地事务保证内。复现见 `tests/unit/test_hedge_wait.py` 及 RiskEval 的 `examples/joint/wake_contract.py`。
+
+## 数字相同的超限怎样追查
+
+`inquire_hedge` 只接受当前仍超限的已分派工单。它复用 `review_hedge` 的收盘核验和最新观察。宿主绑定的 `resolve`、`read` 和独立补证发布者由服务端提供，用户问题只用于检查范围和排列材料。示例使用装有五仓依赖的宿主，分解释器联调见 RiskEval 的 `examples/joint/inquiry_contract.py`。
+
+```python
+from functools import partial
+from inquiry import EvidenceSource, assess
+from riskagent_agenticrag.tools.inquiry import EvidenceSession
+from riskknowledgegraph_graphrag.inquiry import investigate
+from riskagent_backend.orchestration.hedge_inquiry import inquire_hedge
+
+investigation = inquire_hedge(
+    resolve=resolve_assignment, read=operations_ledger,
+    open_session=partial(EvidenceSession,
+                         read=EvidenceSource(reader_ledger, audit_publisher),
+                         publisher=audit_publisher),
+    investigate=investigate, assess=assess, question=question, budget=3,
+)
+```
+
+- 两个读者各自使用获授权的身份，核对同一台账版本和观察时点。默认按已知事实和固定顺序查询。若为当前请求启用模型，宿主可传入 `partial(investigate, agent=approved_client)`，只在可选方向多于一个时使用。外发问句须符合数据授权范围。
+- 最多查询成交、委托、持仓三个不同主题。每次补证都重新核对分派和主单，交付时比对查询顺序、原件、缺失项和程序复算结果。`version_id` 标识主单观察。补证可独立换版，复核时必须另存 `report.cards` 的版本与摘要，不能只按主单号复用旧解释。
+- `investigated` 表示只读调查已执行。`report.stop` 为 `budget` 时还有未查材料，为 `missing` 时已查完但仍缺证，为 `complete` 时四个假设均可判定。三者都不触发审批、待办写入或销警。`blocked` 不带工单材料，`not_applicable` 表示当前没有已核实的持续超限。
+
+一笔原委托 150、累计成交 150 且无作废的工单，仍可能超出 59.50。先看原仓加完整委托能否回到限额内，再查偏差，避免把委托规模问题归到执行环节。

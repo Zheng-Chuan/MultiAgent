@@ -128,7 +128,7 @@ class ScopedEventDirectory:
             return None
         return self.bind_authenticated(task, *auth)
 
-    def bind_authenticated(self, task, ticket, initial):
+    def bind_authenticated(self, task, ticket, initial, *, include_within_limit=False):
         owner, job, instruction = ticket.owner, ticket.task_id, initial.instruction
         key = (owner, job, ticket.step_id)
         event = self._one(ticket)
@@ -174,21 +174,27 @@ class ScopedEventDirectory:
                 return None
             return fresh
 
-        def hint(request):
-            if (request.get("session_id"), request.get("task_id")) != key[:2]:
-                return None
-            return sessions.verified_hint(request, load(*key))
-
         goal = requested_goal(instruction)
         if goal not in ("request", "write", "resume"):
             return None
-        if goal != "resume" and hint(task) != goal:
-            return None
+        read_only = False
+        if goal != "resume":
+            outcome = sessions.verified_operation(task, load(*key))
+            read_only = include_within_limit and outcome == "within_limit"
+            if outcome != goal and not read_only:
+                return None
+
+        def hint(request):
+            if read_only or (request.get("session_id"), request.get("task_id")) != key[:2]:
+                return None
+            return sessions.verified_hint(request, load(*key))
+
         host = AlertHost(
             self.ledger,
             load=load,
             review=self.review,
             dispatch_guard=self.dispatch_guard,
+            read_only=read_only,
             planning_hint=hint,
             planned_step=lambda request: ticket.step_id if hint(request) else None,
         )

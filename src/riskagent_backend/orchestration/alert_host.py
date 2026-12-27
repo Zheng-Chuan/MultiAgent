@@ -61,8 +61,10 @@ def matches_scope(auth, proposal):
     instruction = auth.instruction
     # An explicit desk/date in prose must never silently drift to a
     # different single candidate. Relative dates require host resolution.
-    desk = proposal["alert"]["desk"]
-    day = proposal["evidence"]["as_of"]
+    if proposal["decision"] == "within_limit":
+        desk, day = proposal["desk"], proposal["as_of"]
+    else:
+        desk, day = proposal["alert"]["desk"], proposal["evidence"]["as_of"]
     return compatible(instruction, desk, day, {s["desk"] for s in auth.book.snapshots})
 
 
@@ -111,6 +113,7 @@ class AlertHost:
         load: Callable[[str, str, str], Session | None],
         review: Callable[[dict], Review | None],
         dispatch_guard=nullcontext,
+        read_only: bool = False,
         planning_hint: Callable[[dict], str | None] | None = None,
         planned_step: Callable[[dict], str | None] | None = None,
     ):
@@ -121,6 +124,7 @@ class AlertHost:
         # Service adapters may lock their authorization records here. Every
         # revocation writer must participate in the same locking protocol.
         self.dispatch_guard = dispatch_guard
+        self._read_only = read_only
         self.planning_hint = planning_hint
         self.planned_step = planned_step
         with closing(sqlite3.connect(path)) as db, db:
@@ -403,10 +407,14 @@ class AlertHost:
         for field_name in auth.fields:
             if field_name in proposal.get("sources", {}):
                 proposal["sources"][field_name] = auth.field_source
-        if proposal["decision"] != "awaiting_approval":
-            if goal == "resume" and proposal["decision"] == "within_limit":
+        if proposal["decision"] == "within_limit":
+            if goal == "resume":
                 return blocked("stale_or_replayed")
+            return proposal if matches_scope(auth, proposal) else blocked("context_conflict")
+        if proposal["decision"] != "awaiting_approval":
             return proposal
+        if self._read_only:
+            return blocked("context_conflict")
         if not matches_scope(auth, proposal):
             return blocked("context_conflict")
         if (

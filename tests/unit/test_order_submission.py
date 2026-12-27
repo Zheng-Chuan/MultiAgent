@@ -131,3 +131,50 @@ def test_safe_projection_does_not_claim_a_write_or_expose_secrets():
                                          continuation_id="secret", approval_request={"id": "secret"}))
     assert "未写入" in out["summary"] and "secret" not in str(out)
     assert "已完成" not in bff._build_result_payload({"decision": "unseen"})["summary"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["请只提交告警审批申请", "请核实后创建预警"])
+async def test_assigned_nonbreach_can_only_report_read_result(tmp_path, text):
+    from contextlib import closing
+    import sqlite3
+    from riskagent_backend.orchestration.alert_context import evidence_digest
+    from riskagent_backend.orchestration.backend_workflow import run_alert_ticket
+    from tests.unit.test_alert_dialogue import book
+
+    port, state, _ = intake(tmp_path)
+    ticket = state["ticket"]
+    args = dict(owner=ticket.owner, task_id=ticket.task_id, step_id=ticket.step_id)
+    task = dict(session_id=ticket.owner, task_id=ticket.task_id, payload={"content": text})
+
+    def publish(limit):
+        source = book("FX", "EQ", limit=limit)
+        state["auth"] = replace(state["auth"], instruction=text, book=source)
+        digest = evidence_digest(source, "EQ", ticket.business_date)
+        state["events"] = (replace(state["events"][0], evidence_digest=digest),)
+
+    publish(12)
+    assert port._directory(ticket).bind(task) is None
+    assert port.bind_ticket(text + "，请换手") is None
+    assert replace(port, request_id="other").bind_ticket(text) is None
+    host = port.bind_ticket(text)
+    assert host and host.planning_hint(task) is None and host.planned_step(task) is None
+    reply = await run_alert_ticket(host=host, **args)
+    final = reply["final_output"]
+    assert reply["status"] == "stopped" and final["decision"] == "within_limit"
+    assert final["desk"] == "EQ" and final["as_of"] == ticket.business_date
+    assert final["metric_value"] == "12" and final["threshold_value"] == 12
+    assert not reply["receipts"] and not reply["approval_records"]
+
+    for instruction in ("请核实 FX 交易台后创建预警", "请恢复挂起并完成告警写入"):
+        state["auth"] = replace(state["auth"], instruction=instruction)
+        assert port.bind_ticket(instruction) is None
+
+    # A new valid upstream snapshot can authorize only a new binding.
+    publish(10)
+    assert (await run_alert_ticket(host=host, **args))["status"] == "blocked"
+    assert host.planning_hint(task) is None
+    assert port.bind_ticket(text).planning_hint(task) in ("request", "write")
+    with closing(sqlite3.connect(port.ledger)) as db:
+        for table in ("applications", "requests", "review_votes", "review_actors"):
+            assert not db.execute(f"SELECT 1 FROM {table}").fetchone()

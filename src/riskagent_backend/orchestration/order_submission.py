@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from .alert_context import EventContext
-from .alert_host import Review, Session, waiting_orders
+from .alert_host import AlertHost, Review, Session, waiting_orders
 from riskagent_backend.services.alert_goal import (
     APPROVAL_PROCESS, instruction_scope, interpret_instruction, observe_intake, requested_goal,
 )
@@ -132,6 +132,18 @@ class OrderSubmission:
             self.source.issuer, order, self._authenticate, events,
             self.ledger, self.review, guard,
         )
+
+    def bind_ticket(self, instruction: str) -> AlertHost | None:
+        """Bind an already assigned service ticket without discovery or planner fallback."""
+        ticket = self._resolve()
+        if ticket is None:
+            return None
+        task = dict(task_id=ticket.task_id, session_id=ticket.owner, payload=dict(content=instruction))
+        directory = self._directory(ticket)
+        authority = directory.authority(task)
+        if authority is None:
+            return None
+        return directory.bind_authenticated(task, *authority, include_within_limit=True)
 
     async def __call__(self, task: dict):
         """Gateway executor. Transport IDs and metadata confer no authority."""

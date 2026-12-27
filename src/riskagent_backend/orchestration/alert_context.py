@@ -62,6 +62,12 @@ class EventSessions:
 
     @staticmethod
     def verified_hint(task: dict, auth: Session | None) -> str | None:
+        outcome = EventSessions.verified_operation(task, auth)
+        return outcome if outcome in ("request", "write") else None
+
+    @staticmethod
+    def verified_operation(task: dict, auth: Session | None) -> str | None:
+        """A legitimate non-breach is a read result, never a planner capability."""
         task_id = task.get("task_id")
         payload = task.get("payload", task)
         if not auth or not isinstance(payload, dict) or auth.parent_digests:
@@ -75,9 +81,8 @@ class EventSessions:
         if goal not in ("request", "write") or auth.fields["as_of"] == "current":
             return None
         proposal = prepare(dict(task_id=task_id, context=auth.fields), history=auth.book)
-        if proposal["decision"] == "ready" and matches_scope(auth, proposal):
-            # Never pass evidence, operator credentials, a grant or a draft command.
-            return goal
+        if proposal["decision"] in {"ready", "within_limit"} and matches_scope(auth, proposal):
+            return goal if proposal["decision"] == "ready" else "within_limit"
         return None
 
     def __call__(self, owner: str, task_id: str, step_id: str) -> Session | None:

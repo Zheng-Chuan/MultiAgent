@@ -268,6 +268,7 @@ def prepare(task: dict, *, history: HistoricalBook | None = None) -> dict:
     if metric <= limit:
         return {
             "decision": "within_limit",
+            "desk": desk,
             "summary": "未超过指定时点的绝对 Delta 限额，无需写入告警。",
             "metric_value": str(metric),
             "threshold_value": threshold,

@@ -19,6 +19,21 @@ digest = evidence_digest(book, desk, business_date)
 
 在 `OrderSubmission` 中将 `source.fence` 纳入 `business_guard`，同时保留权限目录的撤销保护。直接接入 `ScopedEventDirectory` 时，应在 `dispatch_guard` 组合这两项和工单目录的写锁。所有相关变更方必须遵循相同的锁顺序。审批回调在锁外执行，最终复核与写入在锁内执行。
 
+## 受信工单的直接调用
+
+已有服务端工单时，可用 `OrderSubmission.bind_ticket` 复用身份、事件和证据核验。它不会按自然语言发现工单。以下标识均由已认证的工单服务提供。
+
+```python
+host = port.bind_ticket(instruction)
+if host is None:
+    raise PermissionError("工单、委托或证据未通过核验")
+result = await run_alert_ticket(
+    host=host, owner=ticket.owner, task_id=ticket.task_id, step_id=ticket.step_id,
+)
+```
+
+未超限时 `status=stopped`，`final_output.decision=within_limit`，原数值和来源一同返回。这个绑定没有规划提示，不能发起审批。若之后收到新的超限快照，原绑定失效，须重新绑定。续办仍须匹配原挂起操作。
+
 ## 恢复顺序
 
 1. 服务端持有的原始标识为 `owner`、`task_id`、`step_id`。调用 `host.reconcile(**ids)` 只查账，不写告警、不补审批、不重发。查到账与收到执行回执是两项独立事实。

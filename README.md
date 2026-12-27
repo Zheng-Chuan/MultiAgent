@@ -4,6 +4,8 @@
 
 [当前开发版的委托识别与业务终态](docs/delegation.md) 记录何时能送审、何时需要澄清，以及怎样核实是否实际写入。
 
+[风险敞口超限的核验、写入和恢复](docs/exposure-recovery.md) 说明如何接入 RiskData、恢复原工单，以及如何区分审批票、实际入账与执行回执。
+
 **v0.17.0**　把申请审批、批准后执行和恢复原单拆开。可信事件试验 12/12，原始任务仍为 33/45。
 
 本仓库负责多智能体任务、工具、审批和恢复。任务执行界面与其他四个项目的前端统一在 [RiskAgent-FrontEnd](https://github.com/Zheng-Chuan/RiskAgent-FrontEnd) 维护。Python 包名 `riskagent_backend` 和现有服务接口继续兼容。

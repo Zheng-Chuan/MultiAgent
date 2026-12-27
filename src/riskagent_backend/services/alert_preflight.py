@@ -7,7 +7,7 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, Inexact, InvalidOperation, localcontext
 from typing import Any
 
 from riskagent_backend.data_access import positions_repository
@@ -93,13 +93,17 @@ class HistoricalBook:
     rules: tuple[dict, ...]
     snapshots: tuple[dict, ...]
 
+    def snapshot(self, desk: str, day: str):
+        (snapshot,) = [
+            s for s in self.snapshots if s["desk"] == desk and s["as_of"] == day
+        ]
+        return snapshot
+
     def lookup(self, desk: str, day: str):
         when = date.fromisoformat(day)
         if when.isoformat() != day or when > date.today():
             raise ValueError("invalid as_of")
-        (snapshot,) = [
-            s for s in self.snapshots if s["desk"] == desk and s["as_of"] == day
-        ]
+        snapshot = self.snapshot(desk, day)
         rows = snapshot["positions"]
         if (
             not snapshot["snapshot_id"].strip()
@@ -117,6 +121,17 @@ class HistoricalBook:
             and r["security_id"] == rows[0]["security_id"]
             and date.fromisoformat(r["start"]) <= when < date.fromisoformat(r["end"])
         ]
+        # Older books did not carry the source references or row-level date.
+        # If present, those dimensions must agree with the authorized rule.
+        if any(snapshot.get(k, rule[k]) != rule[k] for k in ("security_id", "currency", "unit")) or any(
+            r.get("as_of", day) != day or r.get("unit", rule["unit"]) != rule["unit"]
+            for r in rows
+        ):
+            raise ValueError("snapshot scope mismatch")
+        if "positions_ref" in snapshot or "rule_ref" in rule:
+            refs = (snapshot.get("positions_ref"), rule.get("rule_ref"))
+            if any(not isinstance(ref, dict) or not ref for ref in refs):
+                raise ValueError("incomplete source references")
         limit = number(rule["limit"])
         if (
             not rule["version"].strip()
@@ -204,6 +219,11 @@ def prepare(task: dict, *, history: HistoricalBook | None = None) -> dict:
                 rule_start=record["start"],
                 rule_end=record["end"],
             )
+            if "rule_ref" in record:
+                trace.update(
+                    rule_ref=dict(record["rule_ref"]),
+                    positions_ref=dict(history.snapshot(desk, day)["positions_ref"]),
+                )
         except (ValueError, TypeError, KeyError, AttributeError, IndexError):
             return clarify("as_of", "snapshot", "rule")
     limit = number(threshold)
@@ -230,7 +250,19 @@ def prepare(task: dict, *, history: HistoricalBook | None = None) -> dict:
         {str(r["position_id"]) for r in rows}
     ) != len(rows):
         return clarify("position_delta")
-    metric = abs(sum(values))
+    # Calculate abs(net), never sum(abs). Fail closed if aggregation rounds.
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 40
+            ctx.traps[Inexact] = True
+            net = sum(values)
+            metric = abs(net)
+    except ArithmeticError:
+        return clarify("metric_precision")
+    if "positions_ref" in trace:
+        if any(v != v.quantize(Decimal("0.01")) for v in values):
+            return clarify("metric_precision")
+        trace["net_delta"] = f"{net:.2f}"
     if metric >= Decimal("1e18"):
         return clarify("metric_precision")
     if metric <= limit:

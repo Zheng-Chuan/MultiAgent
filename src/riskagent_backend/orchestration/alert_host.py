@@ -9,7 +9,7 @@ All workers for a deployment must share the same private local ledger.
 
 from contextlib import closing, nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import json
 import re
@@ -66,6 +66,17 @@ def matches_scope(auth, proposal):
     return compatible(instruction, desk, day, {s["desk"] for s in auth.book.snapshots})
 
 
+# An explicit resume may reclaim a dead reviewer, never a dispatched command.
+# The lease only governs availability. The token fences late workers regardless
+# of clock skew. Pre-upgrade claims lacking a token need operator inspection.
+_REVIEW_LEASE_SECONDS = 90
+_RESUMABLE = """(state='waiting' OR (
+    state IN ('claimed','approval_recorded') AND EXISTS (
+        SELECT 1 FROM review_attempts AS a WHERE a.task=requests.task AND a.lease_until<=?
+    )
+))"""
+
+
 def waiting_orders(path, tickets):
     """Only original pending commands can identify a resumption across sessions.
 
@@ -82,7 +93,7 @@ def waiting_orders(path, tickets):
         for t in tickets:
             row = db.execute(
                 "SELECT snapshot FROM requests JOIN frozen USING(task) "
-                "WHERE task=? AND state='waiting'", (t.task_id,)
+                "WHERE task=? AND state IN ('waiting','claimed','approval_recorded')", (t.task_id,)
             ).fetchone()
             if row:
                 frozen = json.loads(row[0])
@@ -138,6 +149,12 @@ class AlertHost:
                   actor TEXT NOT NULL, role TEXT NOT NULL, assignment_id TEXT NOT NULL)
             """)
 
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS review_attempts(
+                  task TEXT PRIMARY KEY, token TEXT NOT NULL, lease_until REAL NOT NULL,
+                  reviewer_scope TEXT)
+            """)
+
     def _submit_application(self, task_id, owner, step, auth, proposal, cancelled):
         """A durable request is not an approval, a resumable command or an alert."""
         principal = fingerprint([owner, auth.subject, step])
@@ -187,8 +204,8 @@ class AlertHost:
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute(
                 "SELECT snapshot FROM requests JOIN frozen USING(task) "
-                "WHERE task=? AND state='waiting' AND expires>?",
-                (task_id, time.time()),
+                f"WHERE task=? AND {_RESUMABLE} AND expires>?",
+                (task_id, time.time(), time.time()),
             ).fetchone()
         if not row:
             return None
@@ -212,27 +229,70 @@ class AlertHost:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM applications WHERE task=?", (task_id,)).fetchone():
                 return None
+            now = time.time()
+            recorded = False
             if resume:
                 row = db.execute(
-                    "SELECT frozen.snapshot,requests.expires FROM requests JOIN frozen USING(task) WHERE task=? AND binding=? AND state='waiting' AND expires>?",
-                    (task_id, key, time.time()),
+                    "SELECT frozen.snapshot,requests.expires,state FROM requests JOIN frozen USING(task) "
+                    f"WHERE task=? AND binding=? AND {_RESUMABLE} AND expires>?",
+                    (task_id, key, now, now),
                 ).fetchone()
                 if not row:
                     return None
+                snapshot, expires = json.loads(row[0]), min(expires, row[1])
+                recorded = row[2] == "approval_recorded"
+                if not recorded:
+                    db.execute("UPDATE requests SET state='claimed' WHERE task=?", (task_id,))
+            else:
+                if not db.execute(
+                    "INSERT OR IGNORE INTO requests VALUES (?,?,'claimed',?)",
+                    (task_id, key, expires),
+                ).rowcount:
+                    return None
                 db.execute(
-                    "UPDATE requests SET state='claimed' WHERE task=?", (task_id,)
+                    "INSERT INTO frozen VALUES (?,?)",
+                    (task_id, json.dumps(snapshot, allow_nan=False)),
                 )
-                return json.loads(row[0]), min(expires, row[1])
-            if not db.execute(
-                "INSERT OR IGNORE INTO requests VALUES (?,?,'claimed',?)",
-                (task_id, key, expires),
-            ).rowcount:
-                return None
+            attempt = (task_id, uuid4().hex)
             db.execute(
-                "INSERT INTO frozen VALUES (?,?)",
-                (task_id, json.dumps(snapshot, allow_nan=False)),
+                "INSERT INTO review_attempts(task,token,lease_until) VALUES(?,?,?) "
+                "ON CONFLICT(task) DO UPDATE SET token=excluded.token,lease_until=excluded.lease_until",
+                (*attempt, now + _REVIEW_LEASE_SECONDS),
             )
-            return snapshot, expires
+            return snapshot, expires, attempt, recorded
+
+    def _record_vote(self, attempt, command_id, signer, answer, recorded):
+        """Persist a verified vote before dispatch. Never turn a saved vote into credentials."""
+        task_id = attempt[0]
+        # The resumption instruction can differ from the first request. The
+        # authenticated reviewer, appointment and frozen command must not.
+        appointment = signer.operator.appointment
+        scope = fingerprint([signer.operator.subject, signer.role,
+                             asdict(appointment) if appointment else None])
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT state,reviewer_scope FROM requests JOIN review_attempts USING(task) "
+                "WHERE task=? AND token=?", attempt
+            ).fetchone()
+            if recorded:
+                vote = db.execute(
+                    "SELECT v.command_id,v.digest,v.approved,a.actor,a.role FROM review_votes v "
+                    "JOIN review_actors a USING(task,command_id,digest) WHERE task=?", (task_id,)
+                ).fetchone()
+                return (row == ("approval_recorded", scope) and answer.approved
+                        and vote == (command_id, answer.digest, 1, signer.operator.subject, signer.role))
+            if row != ("claimed", None):
+                return False
+            db.execute("INSERT INTO review_actors VALUES (?,?,?,?,?,?)",
+                       (task_id, command_id, answer.digest, signer.operator.subject,
+                        signer.role, signer.assignment_id))
+            db.execute("INSERT INTO review_votes VALUES (?,?,?,?,?)",
+                       (task_id, command_id, answer.digest, int(answer.approved), int(time.time())))
+            db.execute("UPDATE review_attempts SET reviewer_scope=? WHERE task=?", (scope, task_id))
+            db.execute("UPDATE requests SET state=? WHERE task=?",
+                       ("approval_recorded" if answer.approved else "rejected", task_id))
+            return True
 
     def reconcile(self, *, owner, task_id, step_id):
         """Observe a committed row after worker loss. Never approve or resend."""
@@ -243,12 +303,13 @@ class AlertHost:
             auth = self.load(owner, task_id, step_id)
             with closing(sqlite3.connect(self.path)) as db:
                 row = db.execute(
-                    "SELECT requests.state,frozen.snapshot FROM requests JOIN frozen USING(task) WHERE task=?",
+                    "SELECT requests.state,frozen.snapshot,expires,lease_until FROM requests "
+                    "JOIN frozen USING(task) LEFT JOIN review_attempts USING(task) WHERE task=?",
                     (task_id,),
                 ).fetchone()
             if not row or not auth or auth.expires <= time.time():
                 return blocked("denied")
-            state, raw = row
+            state, raw, expires, lease_until = row
             frozen = json.loads(raw)
             alert = frozen["pending"][1]["params"]["alert"]
             if (
@@ -261,6 +322,15 @@ class AlertHost:
                 verified=False,
                 command_id=frozen["pending"][1]["command_id"],
             )
+            if state in ("claimed", "approval_recorded", "waiting"):
+                action = "reconfirm_approval" if state == "approval_recorded" else "resume_review"
+                if time.time() >= expires or auth.revision != frozen["revision"]:
+                    action = "check_authority"
+                elif state != "waiting" and lease_until is None:
+                    action = "manual_review"
+                elif state != "waiting" and lease_until > time.time():
+                    action = "wait"
+                return dict(result, decision=state, next_action=action)
             if state not in {
                 "dispatching",
                 "verification_failed",
@@ -289,12 +359,17 @@ class AlertHost:
             )
             return result
 
-    def _seal(self, task_id, state):
+    def _seal(self, attempt, state):
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute(
-                "UPDATE requests SET state=? WHERE task=? AND state IN ('claimed','dispatching')",
-                (state, task_id),
-            )
+            updated = db.execute(
+                "UPDATE requests SET state=? WHERE (? != 'dispatching' OR state='approval_recorded') "
+                "AND task=? AND state IN "
+                "('claimed','approval_recorded','dispatching') AND EXISTS "
+                "(SELECT 1 FROM review_attempts a WHERE a.task=requests.task AND a.token=?)",
+                (state, state, *attempt),
+            ).rowcount
+            if state == "dispatching" and not updated:
+                raise RuntimeError("review attempt superseded before dispatch")
 
     def execute(self, task, step_id, parents, cancelled=None):
         task_id, owner = task.get("task_id"), task.get("session_id")
@@ -329,6 +404,8 @@ class AlertHost:
             if field_name in proposal.get("sources", {}):
                 proposal["sources"][field_name] = auth.field_source
         if proposal["decision"] != "awaiting_approval":
+            if goal == "resume" and proposal["decision"] == "within_limit":
+                return blocked("stale_or_replayed")
             return proposal
         if not matches_scope(auth, proposal):
             return blocked("context_conflict")
@@ -367,7 +444,23 @@ class AlertHost:
         )
         if not claim:
             return blocked("stale_or_replayed")
-        frozen, expiry = claim
+        frozen, expiry, attempt, recorded = claim
+        try:
+            return self._review_and_dispatch(
+                auth, owner, task_id, step_id, dialogue, proposal, frozen, expiry,
+                attempt, recorded, cancelled,
+            )
+        finally:
+            # Normal exceptions permit an immediate explicit resume. A hard
+            # process loss leaves a bounded lease behind instead.
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute("UPDATE review_attempts SET lease_until=0 WHERE task=? AND token=?", attempt)
+
+    def _review_and_dispatch(
+        self, auth, owner, task_id, step_id, dialogue, proposal, frozen, expiry,
+        attempt, recorded, cancelled,
+    ):
+        instruction = auth.instruction
         dialogue._pending = frozen["pending"]
         command = dialogue._pending[1]
         proposal.update(
@@ -379,32 +472,41 @@ class AlertHost:
         try:
             selected = select_reviewer(auth, packet)
         except PermissionError:
-            self._seal(task_id, "rejected")
+            self._seal(attempt, "rejected")
             return blocked("rejected", detail="review_authority_unverified")
         if selected is not None:
             packet["review_authority"] = selected.facts()
             packet["assignment_id"] = selected.assignment_id
-        answer = self.review(deepcopy(packet))
+        if recorded:
+            packet["reconfirm"] = True
+        try:
+            answer = self.review(deepcopy(packet))
+        except (TimeoutError, ConnectionError):
+            answer = None
+            proposal["detail"] = "review_unavailable"
         if answer is None:
-            self._seal(task_id, "waiting")
+            if cancelled is not None and cancelled.is_set():
+                self._seal(attempt, "revoked")
+                return blocked("revoked")
+            if recorded:
+                proposal.update(decision="approval_recorded", next_action="reconfirm_approval")
+            else:
+                self._seal(attempt, "waiting")
             return proposal
         # Keep the first received vote, not credentials. The dispatch guard and
         # dialogue must still verify the vote, operator and current evidence.
         if not isinstance(answer, Review) or type(answer.approved) is not bool:
-            self._seal(task_id, "rejected")
+            self._seal(attempt, "rejected")
             return blocked("rejected")
         try:
             signer = verify_vote(auth, packet, answer, selected)
         except PermissionError:
             signer = None
-        if signer is not None:
-            with closing(sqlite3.connect(self.path)) as db, db:
-                db.execute("INSERT INTO review_actors VALUES (?,?,?,?,?,?)",
-                           (task_id, command["command_id"], answer.digest, signer.operator.subject,
-                            signer.role, signer.assignment_id))
-                db.execute("INSERT INTO review_votes VALUES (?,?,?,?,?)",
-                           (task_id, command["command_id"], answer.digest,
-                            int(answer.approved), int(time.time())))
+        if signer is not None and not self._record_vote(
+            attempt, command["command_id"], signer, answer, recorded
+        ):
+            self._seal(attempt, "rejected")
+            return blocked("rejected", detail="prior_vote_mismatch")
         with self.dispatch_guard():
             current = self.load(owner, task_id, step_id)
             if (
@@ -420,10 +522,10 @@ class AlertHost:
                 or current.revision != auth.revision
                 or current.book != auth.book
             ):
-                self._seal(task_id, "revoked")
+                self._seal(attempt, "revoked")
                 return blocked("revoked")
             if signer is None:
-                self._seal(task_id, "rejected")
+                self._seal(attempt, "rejected")
                 return blocked("rejected", detail="review_identity_mismatch")
             try:
                 # A valid vote is not a standing permission. Re-resolve the
@@ -432,7 +534,7 @@ class AlertHost:
                         or verify_vote(current, packet, answer, selected) != signer):
                     raise PermissionError("reviewer changed")
             except PermissionError:
-                self._seal(task_id, "rejected")
+                self._seal(attempt, "rejected")
                 return blocked("rejected", detail="review_authority_changed")
             result = dialogue.review(
                 book=current.book,
@@ -440,9 +542,9 @@ class AlertHost:
                 credential=answer.credential,
                 approved=answer.approved,
                 digest=answer.digest,
-                before_dispatch=lambda: self._seal(task_id, "dispatching"),
+                before_dispatch=lambda: self._seal(attempt, "dispatching"),
             )
-            self._seal(task_id, result["decision"])
+            self._seal(attempt, result["decision"])
             return dict(
                 result,
                 evidence=proposal["evidence"],

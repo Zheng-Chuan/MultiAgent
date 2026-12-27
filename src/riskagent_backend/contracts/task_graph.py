@@ -33,6 +33,34 @@ _ALLOWED_NODE_STATUSES = {
 }
 
 
+def valid_condition(condition: Any) -> bool:
+    """Reject unsupported operators before planning or scheduling any step."""
+    if condition is None or isinstance(condition, bool):
+        return True
+    if isinstance(condition, str):
+        # Bare paths and named status checks are legacy forms.
+        raw = condition.strip()
+        if ":" not in raw:
+            return bool(raw)
+        op, _, rest = raw.partition(":")
+        path, separator, _ = rest.partition(":")
+        return bool(path.strip()) and (
+            op.lower() in {"truthy", "falsy"}
+            or (op.lower() in {"equals", "not_equals"} and bool(separator))
+        )
+    if not isinstance(condition, dict):
+        return False
+    op = str(condition.get("op") or "").strip().lower()
+    if op == "always":
+        return True
+    if op == "status_in":
+        values = condition.get("value", condition.get("values"))
+        return isinstance(values, list) and bool(values) and all(is_non_empty_str(v) for v in values)
+    return is_non_empty_str(condition.get("path")) and (
+        op in {"truthy", "falsy"} or (op in {"equals", "not_equals"} and "value" in condition)
+    )
+
+
 def validate_task_graph(graph: dict[str, Any]) -> tuple[bool, list[str]]:
     """验证 TaskGraph."""
     if not isinstance(graph, dict):
@@ -65,6 +93,9 @@ def validate_task_graph(graph: dict[str, Any]) -> tuple[bool, list[str]]:
                 errors.append("duplicate_task_graph_step_id")
             step_ids.add(sid)
             dependency_map.setdefault(sid, set())
+
+        if not valid_condition(node.get("condition")):
+            errors.append("bad_task_graph_condition")
 
         kind = node.get("kind")
         if not is_non_empty_str(kind) or str(kind) not in _ALLOWED_NODE_KINDS:
@@ -109,6 +140,8 @@ def validate_task_graph(graph: dict[str, Any]) -> tuple[bool, list[str]]:
             if not isinstance(edge, dict):
                 errors.append("bad_task_graph_edge")
                 continue
+            if not valid_condition(edge.get("condition")):
+                errors.append("bad_task_graph_condition")
             from_step_id = edge.get("from_step_id")
             to_step_id = edge.get("to_step_id")
             if not is_non_empty_str(from_step_id) or not is_non_empty_str(to_step_id):
@@ -453,7 +486,7 @@ def append_replan_subgraph(
                 {
                     "from_step_id": step_id_map[str(from_step_id)],
                     "to_step_id": step_id_map[str(to_step_id)],
-                    "condition": edge.get("condition") or "always",
+                    "condition": edge.get("condition", "always"),
                 }
             )
 
@@ -487,5 +520,6 @@ __all__ = [
     "build_task_graph_from_plan_steps",
     "append_replan_subgraph",
     "normalize_task_graph",
+    "valid_condition",
     "validate_task_graph",
 ]

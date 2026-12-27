@@ -160,7 +160,7 @@ def _approval_matches(result, final, operation, command, digest, actor, state):
         return False
     writes = [r for r in receipts if r.get("side_effect") or r.get("tool_name") == "write_alert"]
     approval_only = state == "approval_recorded" and operation in (
-        "dispatching", "verification_failed", "completed"
+        "approval_recorded", "dispatching", "verification_failed", "completed"
     )
     if not writes:
         # Loss of the execution receipt does not erase a durable, authenticated vote.

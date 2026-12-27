@@ -106,7 +106,7 @@ def _ensure_governed_side_effect_step(
             if isinstance(edge, dict) and str(edge.get("to_step_id") or "") == fin_id:
                 src = str(edge.get("from_step_id") or "")
                 if src:
-                    updated_edges.append({"from_step_id": src, "to_step_id": hitl_step_id})
+                    updated_edges.append({**edge, "to_step_id": hitl_step_id})
                     redirected = True
             else:
                 updated_edges.append(edge)
@@ -397,6 +397,8 @@ async def run_planning_stage(
             )
         )
         _restore_identity(task, state.orchestrator_result.output, alert_host)
+        if not plan_context.get("host_alert"):
+            _ensure_governed_side_effect_step(task=task, plan_output=state.orchestrator_result.output)
         await sync_planned_task_graph(
             runtime_task_store=runtime_task_store,
             task_id=task_id,
@@ -468,18 +470,25 @@ async def run_planning_stage(
                 _restore_identity(task, replan_result.output, alert_host)
                 if not _matches_alert_plan(replan_base, replan_result.output):
                     raise RuntimeError("GOVERNED_ALERT_STEP_MISSING_OR_AMBIGUOUS")
-                recheck = await call_critic_review(
-                    critic_agent=critic_agent,
-                    task=task,
-                    orchestrator=replan_result.output,
-                )
-                if not recheck.ok or recheck.output.get("ok") is not True:
+            else:
+                _ensure_governed_side_effect_step(task=task, plan_output=replan_result.output)
+            recheck = await call_critic_review(
+                critic_agent=critic_agent,
+                task=task,
+                orchestrator=replan_result.output,
+            )
+            if not recheck.ok or recheck.output.get("ok") is not True:
+                if plan_context.get("host_alert"):
                     raise RuntimeError("GOVERNED_ALERT_REPLAN_REJECTED")
+                raise RuntimeError("REPLAN_REJECTED")
+            if plan_context.get("host_alert"):
                 state.active_task_graph = replan_result.output
             else:
+                # Preserve the replan marker for tracing, never the rejected
+                # operations. Use the reviewed graph with its original edges.
                 state.active_task_graph = append_replan_subgraph(
-                    state.active_task_graph,
-                    replan_result.output,
+                    {},
+                    replan_result.output["task_graph"],
                     reason=build_replan_reason(state.critic_result.output),
                 )
             await sync_planned_task_graph(
@@ -493,11 +502,10 @@ async def run_planning_stage(
                 "reason": build_replan_reason(state.critic_result.output),
                 "orchestrator_plan": replan_result.output,
             }
-            if plan_context.get("host_alert"):
-                replan_details["rejected_plan"] = state.orchestrator_result.output
-                replan_details["rejected_review"] = state.critic_result.output
-                state.orchestrator_result = replan_result
-                state.critic_result = recheck
+            replan_details["rejected_plan"] = state.orchestrator_result.output
+            replan_details["rejected_review"] = state.critic_result.output
+            state.orchestrator_result = replan_result
+            state.critic_result = recheck
             logger.info(
                 "[ProactiveWorkflow] Replan completed with %s nodes",
                 len(state.active_task_graph.get("nodes", [])) if isinstance(state.active_task_graph, dict) else 0,
@@ -508,7 +516,6 @@ async def run_planning_stage(
                 if not state.critic_result.ok or state.critic_result.output.get("ok") is not True:
                     raise RuntimeError("GOVERNED_ALERT_REVIEW_INCOMPLETE")
             else:
-                _ensure_governed_side_effect_step(task=task, plan_output=state.active_task_graph)
                 route_method(task, state.active_task_graph)
             _restore_identity(task, state.active_task_graph, alert_host)
             if plan_context.get("host_alert") and not _matches_alert_plan(plan_context, state.active_task_graph):

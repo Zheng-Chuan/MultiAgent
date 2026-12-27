@@ -21,7 +21,7 @@ from ast import literal_eval
 from collections.abc import Mapping
 from typing import Any, Awaitable, Callable
 
-from riskagent_backend.contracts.task_graph import normalize_task_graph
+from riskagent_backend.contracts.task_graph import normalize_task_graph, valid_condition
 from riskagent_backend.orchestration.node_executors import NodeExecutor, receipt_status
 from riskagent_backend.services.alert_preflight import HistoricalBook
 from riskagent_backend.orchestration.tool_executor import execute_agent_command  # noqa: F401
@@ -169,6 +169,16 @@ class TaskGraphExecutor:
                     completed.discard(step_id)
                     skipped.discard(step_id)
                     node_statuses[step_id] = "pending"
+
+        # Direct executor calls (including resumes) can bypass the planner.
+        # Reject the entire graph before a sibling with side effects can run.
+        if any(not valid_condition(part.get("condition")) for part in (*nodes, *edges)):
+            status = "blocked"
+            errors.append("bad_task_graph_condition")
+            final_output = {"decision": "invalid_condition"}
+            for node in remaining.values():
+                node["status"] = "blocked"
+            remaining.clear()
 
         while remaining:
             terminal_steps = completed | skipped
@@ -582,12 +592,12 @@ class TaskGraphExecutor:
         parent_step_id: str | None,
         node_statuses: dict[str, str],
     ) -> bool:
-        if condition in (None, "", True):
+        if condition is None or condition is True:
             return True
-        if condition is False:
+        if condition is False or not valid_condition(condition):
             return False
         if isinstance(condition, dict):
-            op = str(condition.get("op") or "always").strip().lower()
+            op = condition["op"].strip().lower()
             if op == "always":
                 return True
             if op == "status_in":
@@ -597,6 +607,8 @@ class TaskGraphExecutor:
                 return current in allowed
             path = str(condition.get("path") or "").strip()
             actual = self._resolve_condition_value(context=context, path=path)
+            if actual is None:
+                return False
             if op == "truthy":
                 return bool(actual)
             if op == "falsy":
@@ -606,7 +618,7 @@ class TaskGraphExecutor:
                 return actual == expected
             if op == "not_equals":
                 return actual != expected
-            return bool(actual)
+            return False
 
         raw = str(condition).strip()
         if not raw:
@@ -628,16 +640,13 @@ class TaskGraphExecutor:
             if parent_step_id is None:
                 return False
             return str(node_statuses.get(parent_step_id) or "").lower() == "failed"
-        if lowered.startswith("truthy:"):
-            return bool(self._resolve_condition_value(context=context, path=raw.split(":", 1)[1]))
-        if lowered.startswith("falsy:"):
-            return not bool(self._resolve_condition_value(context=context, path=raw.split(":", 1)[1]))
-        if lowered.startswith("equals:"):
-            path, expected = self._split_condition_path_and_value(raw[len("equals:") :])
-            return self._resolve_condition_value(context=context, path=path) == self._parse_condition_value(expected)
-        if lowered.startswith("not_equals:"):
-            path, expected = self._split_condition_path_and_value(raw[len("not_equals:") :])
-            return self._resolve_condition_value(context=context, path=path) != self._parse_condition_value(expected)
+        if ":" in raw:
+            op, _, rest = raw.partition(":")
+            path, expected = self._split_condition_path_and_value(rest)
+            return self._evaluate_condition(
+                condition={"op": op, "path": path, "value": self._parse_condition_value(expected)},
+                context=context, parent_step_id=parent_step_id, node_statuses=node_statuses,
+            )
         return bool(self._resolve_condition_value(context=context, path=raw))
 
     def _build_condition_context(
@@ -678,7 +687,7 @@ class TaskGraphExecutor:
         for part in path.split("."):
             key = part.strip()
             if not key:
-                continue
+                return None
             if isinstance(current, Mapping) and key in current:
                 current = current[key]
                 continue

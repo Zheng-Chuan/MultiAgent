@@ -35,7 +35,10 @@ class EventContext:
 def evidence_digest(book: HistoricalBook, desk: str, day: str) -> str:
     """Bind the unique effective policy and the snapshot, including the rows."""
     rows, _, rule, snapshot_id = book.lookup(desk, day)
-    return fingerprint([desk, day, snapshot_id, rows, rule])
+    fields = [desk, day, snapshot_id, rows, rule]
+    if "rule_ref" in rule:
+        fields.append(book.snapshot(desk, day)["positions_ref"])
+    return fingerprint(fields)
 
 
 @dataclass(frozen=True)

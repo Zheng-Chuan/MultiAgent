@@ -263,3 +263,48 @@ def test_untrusted_history_never_activates_historical_writes():
 
     assert not run(None)["approval_records"]
     assert len(run(book)["approval_records"]) == 1
+
+
+@pytest.mark.parametrize("delta, severity", [("-1.10", None), ("-1.30", "WARNING"), ("-1.60", "CRITICAL")])
+def test_versioned_book_binds_both_sources_and_net_delta(delta, severity):
+    from riskagent_backend.orchestration.alert_context import evidence_digest
+    from tests.unit.test_alert_dialogue import book
+
+    day = "2025-02-01"
+    history = book("FX", limit="1.00")
+    snap, = history.snapshots
+    rule, = history.rules
+    snap["positions_ref"] = dict(source="positions", document_version=12, content_hash="a" * 64)
+    rule["rule_ref"] = dict(source="limits", document_version=3, content_hash="b" * 64)
+    snap["positions"][0].update(delta=delta, as_of=day, unit=rule["unit"])
+    snap["positions"].append(dict(snap["positions"][0], position_id="offset", delta="0.10"))
+    task = {"context": {**TASK["context"], "as_of": day}}
+    result = pre.prepare(task, history=history)
+    if severity is None:
+        assert result["decision"] == "within_limit"
+        assert result["net_delta"] == "-1.00"
+        assert "alert" not in result
+        return
+    assert result["alert"]["severity"] == severity
+    evidence = result["evidence"]
+    assert evidence["rule_ref"] == rule["rule_ref"]
+    assert evidence["positions_ref"] == snap["positions_ref"]
+    assert evidence["net_delta"] == ("-1.20" if severity == "WARNING" else "-1.50")
+    before = evidence_digest(history, "FX", day)
+    snap["positions_ref"]["document_version"] += 1
+    assert before != evidence_digest(history, "FX", day)
+    assert result["alert"]["alert_id"] != pre.prepare(task, history=history)["alert"]["alert_id"]
+
+
+@pytest.mark.parametrize("field, value", [
+    ("as_of", "2025-02-02"), ("unit", "USD"), ("delta", "0.00001"),
+])
+def test_mismatched_versioned_snapshot_fails_closed(field, value):
+    from tests.unit.test_alert_dialogue import book
+
+    history = book("FX")
+    history.snapshots[0]["positions_ref"] = {"source": "positions"}
+    history.rules[0]["rule_ref"] = {"source": "limits"}
+    history.snapshots[0]["positions"][0][field] = value
+    task = {"context": {**TASK["context"], "as_of": "2025-02-01"}}
+    assert pre.prepare(task, history=history)["decision"] == "needs_clarification"

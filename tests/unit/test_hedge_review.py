@@ -308,3 +308,192 @@ def test_same_followup_across_checks_distinct_release_identity(grant, fact):
     assert first["version_id"] != second["version_id"]
     other = replace(grant, order=replace(grant.order, task_id="other"))
     assert review(other, fact)["tracking_id"] != first["tracking_id"]
+
+
+@pytest.fixture
+def assigned_split(grant, fact):
+    """RiskData has already reconciled this post-close order to a new report."""
+    split = dict(
+        order_id="desk-88",
+        through_seq=2,
+        duplicates=1,
+        active=["lot-1", "lot-2"],
+        busted=[],
+        pending=[],
+        expected_net="490.00",
+        report_id="s3",
+        state="matched",
+    )
+    for key in ("trade", "cause", "bridge"):
+        del fact[key]
+    fact.update(
+        schema="risk.hedge.v2",
+        close_status="original",
+        close=deepcopy(fact["original"]),
+        split=split,
+    )
+    return replace(grant, order_id="desk-88"), fact
+
+
+def test_bust_requires_a_new_matching_report_on_the_same_order(assigned_split):
+    grant, fact = assigned_split
+    first = review(grant, fact)
+    assert first["current_action"] == "record_within_limit"
+    assert first["follow_up"] == "check_residual"
+    fact["split"].update(
+        active=["lot-1"],
+        busted=["lot-2"],
+        through_seq=3,
+        state="stale_report",
+        expected_net="530.00",
+    )
+    fact.update(current=None, current_status="unknown")
+    fact["ref"]["document_version"] += 1
+    waiting = review(grant, fact)
+    assert waiting["current_action"] == waiting["follow_up"] == "request_snapshot"
+    assert waiting["fact"]["current"] is None
+    fact["split"].update(state="matched", report_id="s4")
+    fact["ref"]["document_version"] += 1
+    fact.update(
+        current_status="breached",
+        current=dict(
+            snapshot_id="s4",
+            at=stamp("15:28"),
+            published_at=stamp("15:29"),
+            net_delta="530.00",
+            exposure="530.00",
+            breach_amount="30.00",
+            breached=True,
+        ),
+    )
+    updated = review(grant, fact)
+    assert updated["current_action"] == "escalate"
+    assert updated == review(grant, fact)
+    results = [first, waiting, updated]
+    assert len({r["tracking_id"] for r in results}) == 1
+    assert len({r["version_id"] for r in results}) == 3
+    for r in results:
+        assert r["status"] == "reviewed" and r["close_action"] == "retain"
+        assert not r["closed"] and not r["receipts"]
+
+
+@pytest.mark.parametrize(
+    ("state", "changes", "follow_up"),
+    [
+        (
+            "no_events",
+            dict(through_seq=0, duplicates=0, active=[], expected_net=None),
+            "request_events",
+        ),
+        (
+            "missing_fill",
+            dict(active=[], pending=["lot-2"], expected_net=None),
+            "request_events",
+        ),
+        ("sequence_gap", dict(active=[], expected_net=None), "request_events"),
+        ("report_ahead", {}, "request_events"),
+        ("stale_report", {}, "request_snapshot"),
+        ("no_report", dict(report_id=None), "request_snapshot"),
+        ("mismatch", {}, "reconcile_snapshot"),
+    ],
+)
+def test_unreconciled_never_uses_a_projection_or_previous_report(
+    assigned_split, state, changes, follow_up
+):
+    grant, fact = assigned_split
+    fact["split"].update(state=state, **changes)
+    assert review(grant, fact) == BLOCKED
+    fact.update(current=None, current_status="unknown")
+    result = review(grant, fact)
+    assert result["follow_up"] == follow_up
+    assert result["current_action"] == "request_snapshot"
+    assert result["closed"] is False and not result["receipts"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("order_id", "desk-89"),
+        ("report_id", "s1"),
+        ("report_id", "another"),
+        ("report_id", None),
+        ("expected_net", "489.00"),
+        ("expected_net", None),
+        ("duplicates", True),
+        ("through_seq", 0),
+        ("through_seq", -1),
+        ("state", "approved"),
+        ("busted", ["lot-1"]),
+        ("active", ["lot-2", "lot-1"]),
+        ("active", ["lot-1", "lot-1"]),
+        ("active", ["lot-1", {"lot-2": "pass"}]),
+        ("pending", ["lot-3"]),
+        ("events", [{"kind": "bust"}]),
+    ],
+)
+def test_conflicting_or_extra_split_fields_are_not_disclosed(
+    assigned_split, field, value
+):
+    grant, fact = assigned_split
+    fact["split"][field] = value
+    assert review(grant, fact) == BLOCKED
+
+
+def test_split_authorization_is_order_specific_and_cannot_be_downgraded(assigned_split):
+    grant, fact = assigned_split
+    assert review(replace(grant, order_id=None), fact) == BLOCKED
+    other = replace(grant, order_id="desk-89")
+    assert review(other, fact) == BLOCKED
+    assert (
+        review_hedge(resolve=Mock(side_effect=[grant, other]), read=lambda: fact)
+        == BLOCKED
+    )
+    first = review(grant, fact)
+    fact["split"]["order_id"] = other.order_id
+    assert review(other, fact)["tracking_id"] != first["tracking_id"]
+    fact["schema"] = "risk.hedge.v1"
+    assert review(other, fact) == BLOCKED
+
+
+def test_split_assignment_cannot_fall_back_to_a_single_fill(grant, fact):
+    assert review(replace(grant, order_id="desk-88"), fact) == BLOCKED
+    read = Mock(side_effect=AssertionError("malformed grant must not read a ledger"))
+    for value in ("", " ", "desk/89", False):
+        assert (
+            review_hedge(resolve=lambda: replace(grant, order_id=value), read=read)
+            == BLOCKED
+        )
+    read.assert_not_called()
+
+
+def test_split_rejects_mutated_evidence_during_recheck(assigned_split):
+    grant, fact = assigned_split
+
+    def changed():
+        fact["split"]["duplicates"] += 1
+        return fact
+
+    assert review_hedge(resolve=lambda: grant, read=changed) == BLOCKED
+
+
+def test_voided_fills_can_match_an_independent_report(assigned_split):
+    grant, fact = assigned_split
+    fact["split"].update(
+        through_seq=4,
+        active=[],
+        busted=["lot-1", "lot-2"],
+        expected_net="560.00",
+    )
+    fact["current"].update(
+        net_delta="560.00", exposure="560.00", breach_amount="60.00", breached=True
+    )
+    fact["current_status"] = "breached"
+    assert review(grant, fact)["current_action"] == "escalate"
+    fact["current"]["published_at"] = stamp("15:31")
+    assert review(grant, fact) == BLOCKED
+
+
+def test_split_order_cannot_change_the_close(assigned_split):
+    grant, fact = assigned_split
+    fact["close"]["net_delta"] = "490.00"
+    assert review(grant, fact) == BLOCKED

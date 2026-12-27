@@ -18,7 +18,7 @@
 使用 [review_hedge](../src/riskagent_backend/orchestration/hedge_review.py) 独立处理已认证的只读核查工单。调用方绑定两个服务回调。模型可提出待核问题，不能提供工单、授予权限、回填事实或执行销警。
 
 - `resolve()` 每次向认证及工单服务核实身份、唯一分派、权限版本和有效期。无权或歧义时返回 `None`。有权时返回 `HedgeAssignment`，包含原 `WorkOrder`、案件编号、交易台、账簿、标的、币种、收盘截止、观察时点、发布者、初报编号、权限版本和过期时间。过期时间使用 Unix 秒。交易日使用工单约定时区的收盘日期。
-- `read()` 使用同一授权范围绑定的 RiskData `HedgeSource`，按指定读者和发布版本读取一份 `risk.hedge.v1`。原件由可信服务发布，禁止把聊天内容或外部 JSON 直接包装成该回调。原始事件排序、有效性、敞口计算及变动分解由 RiskData 完成。
+- `read()` 使用同一授权范围绑定的 RiskData `HedgeSource`，按指定读者和发布版本读取一份核查结果。原件由可信服务发布，禁止把聊天内容或外部 JSON 直接包装成该回调。原始事件排序、有效性、敞口计算及变动分解由 RiskData 完成。
 
 ```python
 from riskagent_backend.orchestration.hedge_review import review_hedge
@@ -28,12 +28,27 @@ review = review_hedge(resolve=load_current_assignment, read=bound_hedge_source)
 
 核查入口先认证，再取证。交付前重读全部事实并复核授权。初报未超限、权限变更、来源失效、证据矛盾或版本中途变化时返回 `blocked`，不返回事实。该过程依赖可信宿主并且没有跨服务原子性保证。
 
+## 拆单成交及作废
+
+授权服务指定核查对象。单笔成交沿用 `HedgeAssignment.order_id=None` 和 `risk.hedge.v1`。拆单核查要求分派中的 `order_id` 与 `risk.hedge.v2` 返回的 `split.order_id` 完全相同。工单和交易委托分别标识跟踪事项和被核查的交易指令。相同工单下换一笔委托，跟踪号随之改变。中途改派、缺少委托号或尝试切换版本都会阻止交付。
+
+示例中收盘净 Delta 为 +560，限额为 500，其他持仓保持不变。收盘后两笔成交使风险降到 +490。第二笔随后被作废，RiskData 根据有效成交算出预期值 +530。旧报告仍显示 +490，此时 `current` 为空，不能沿用旧的限额内结论。等到独立报告与有效成交完全相符，才建议升级这次超限。作废只针对已确认的那笔成交。
+
+| RiskData 核对状态 | 编排器的跟进建议 |
+|---|---|
+| `no_events`、`missing_fill`、`sequence_gap`、`report_ahead` | `request_events`，追查缺失的事件。撤销先到时，原成交仍待核 |
+| `stale_report`、`no_report` | `request_snapshot`，等候覆盖最新事件的报告 |
+| `mismatch` | `reconcile_snapshot`，核对持仓明细和报告的差异 |
+| `matched` | `check_residual`，检查正式报告中的剩余敞口 |
+
+只有 `matched` 可引用当前正式报告。其他状态均为 `current_status=unknown`，此时 `current_action=request_snapshot` 表明当前风险仍需报告确认，具体应优先补哪类资料见 `follow_up`。核查入口不接收原始事件，不自行计数成交或重算敞口，没有自动唤醒、交易作废和销警权限。
+
 ## 读懂输出
 
 - `status=reviewed` 表示这次证据核查完成。`closed=False`、`receipts=[]`，不会修改预警、提额、审批或下单。
 - `close_action` 指定保留初报、继续调查或另记正式更正。保留或更正的报告是否超限见 `fact.close.breached`。
-- `current_action` 只针对独立的后续截面。缺少截面则请求补充，仍超限则建议升级，限额内则记录此次观察。不能据此证明风险已恢复或已批准。`fact.bridge` 记录该截面是否纳入相关持仓及各项有符号变化，无法比较时为空。
-- `follow_up` 指定仍需核实的事项。下表不对故障责任或市场原因作推断。
+- `current_action` 只针对独立的后续截面。缺少截面则请求补充，仍超限则建议升级，限额内则记录此次观察。不能据此证明风险已恢复或已批准。单笔核查的 `fact.bridge` 记录该截面是否纳入相关持仓及各项有符号变化，无法比较时为空。
+- `follow_up` 指定仍需核实的事项。下表列出单笔核查的建议，故障责任和市场原因仍需单独核实。
 
 | 事实标签 | 跟进事项 |
 |---|---|

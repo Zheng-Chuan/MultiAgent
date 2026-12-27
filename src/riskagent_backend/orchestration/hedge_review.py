@@ -34,6 +34,18 @@ class HedgeAssignment:
     revision: str
     expires: int
     synthetic: bool = True
+    order_id: str | None = None  # Only an upstream assignment can select a split order.
+
+
+def _identifier(value):
+    return type(value) is str and re.fullmatch(r"[\w.-]{1,80}", value) is not None
+
+
+def _amount_text(value):
+    return (
+        type(value) is str
+        and re.fullmatch(r"-?[0-9]{1,18}\.[0-9]{2}", value) is not None
+    )
 
 
 def _instant(value):
@@ -51,10 +63,12 @@ def _authorized(grant):
     fields = asdict(grant)
     fields.update(fields.pop("order"))
     expires, synthetic = fields.pop("expires"), fields.pop("synthetic")
+    order_id = fields.pop("order_id")
     return (
         type(expires) is int
         and expires > time()
         and type(synthetic) is bool
+        and (order_id is None or _identifier(order_id))
         and all(type(s) is str and s and s.strip() == s for s in fields.values())
         and grant.order.step_id.casefold() != "unbound"
         and grant.order.business_date == _instant(grant.cutoff).date().isoformat()
@@ -71,6 +85,16 @@ _FOLLOW_UP = {
     "snapshot_omission": "reconcile_snapshot",
     "post_cutoff": "check_remediation",
     "already_included": "check_residual",
+}
+_SPLIT_FOLLOW_UP = {
+    "no_events": "request_events",
+    "missing_fill": "request_events",
+    "sequence_gap": "request_events",
+    "report_ahead": "request_events",
+    "stale_report": "request_snapshot",
+    "no_report": "request_snapshot",
+    "mismatch": "reconcile_snapshot",
+    "matched": "check_residual",
 }
 _CLOSE = {
     "original": "retain",
@@ -94,16 +118,18 @@ def _fields(row, names):
 def _check_scope(grant, fact):
     # Arithmetic and raw event ordering belong to RiskData. Check the binding
     # and reject ambiguous handoffs rather than constructing a new snapshot here.
+    split = grant.order_id is not None
     _fields(
         fact,
         "schema case_id desk book security_id currency unit synthetic cutoff "
-        "as_of limit rule_id trade cause close_status current_status original close current bridge ref",
+        "as_of limit rule_id close_status current_status original close current ref "
+        + ("split" if split else "trade cause bridge"),
     )
     ref, original = fact["ref"], fact["original"]
     _fields(ref, "source publisher document_version content_hash")
     cutoff, as_of = _instant(grant.cutoff), _instant(grant.as_of)
     if (
-        fact["schema"] != "risk.hedge.v1"
+        fact["schema"] != ("risk.hedge.v2" if split else "risk.hedge.v1")
         or fact["unit"] != "raw_position_delta"
         or fact["synthetic"] is not grant.synthetic
         or any(
@@ -123,8 +149,8 @@ def _check_scope(grant, fact):
         raise PermissionError("report outside the assignment")
 
 
-def _check_visibility(grant, fact):
-    cutoff, as_of = _instant(grant.cutoff), _instant(grant.as_of)
+def _single_follow_up(grant, fact):
+    as_of = _instant(grant.as_of)
     trade = fact["trade"]
     if trade is not None:
         _fields(
@@ -154,6 +180,82 @@ def _check_visibility(grant, fact):
         _fields(fact["bridge"], "included hedge_change other_change net_change")
         if type(fact["bridge"]["included"]) is not bool:
             raise ValueError("unverified fill inclusion")
+    cause, close = fact["cause"], fact["close"]
+    status = fact["close_status"]
+    if (
+        (trade is None) != (cause == "unverified")
+        or (status == "original") != (cause in {"post_cutoff", "already_included"})
+        or (
+            status == "restated"
+            and cause not in {"late_booking", "late_arrival", "snapshot_omission"}
+        )
+        or (status == "restated" and close["snapshot_id"] == grant.original_id)
+        or (status != "restated" and close != fact["original"])
+    ):
+        raise ValueError("conflicting close evidence")
+    return _FOLLOW_UP[cause]
+
+
+def _split_follow_up(grant, fact):
+    # Validate only the handoff, never fold events or recompute balances.
+    # A projected Delta cannot stand in for a risk report.
+    split, current = fact["split"], fact["current"]
+    _fields(
+        split,
+        "order_id through_seq duplicates active busted pending expected_net report_id state",
+    )
+    if (
+        split["order_id"] != grant.order_id
+        or not _identifier(fact["rule_id"])
+        or not _amount_text(fact["limit"])
+        or fact["close_status"] != "original"
+        or fact["close"] != fact["original"]
+    ):
+        raise PermissionError("different order or original close")
+    for key in ("duplicates", "through_seq"):
+        if type(split[key]) is not int or split[key] < 0:
+            raise ValueError("invalid event counter")
+    seen = set()
+    for key in ("active", "busted", "pending"):
+        ids = split[key]
+        if (
+            type(ids) is not list
+            or not all(_identifier(i) for i in ids)
+            or ids != sorted(set(ids))
+            or seen.intersection(ids)
+        ):
+            raise ValueError("ambiguous fill identities")
+        seen.update(ids)
+    state, expected, report = split["state"], split["expected_net"], split["report_id"]
+    incomplete = state in {"no_events", "missing_fill", "sequence_gap"}
+    has_lots = bool(split["active"] or split["busted"])
+    if (
+        (state == "no_events") != (split["through_seq"] == 0)
+        or (state == "no_events" and split["duplicates"])
+        or (state == "missing_fill") != bool(split["pending"])
+        or incomplete != (expected is None)
+        or (not incomplete) != has_lots
+        or (expected is not None and not _amount_text(expected))
+    ):
+        raise ValueError("inconsistent reconciliation evidence")
+    if (
+        (
+            report is not None
+            and (not _identifier(report) or report == grant.original_id)
+        )
+        or (not incomplete and (state == "no_report") != (report is None))
+        or (state == "matched") != (current is not None)
+        or (
+            current is not None
+            and (report != current["snapshot_id"] or expected != current["net_delta"])
+        )
+    ):
+        raise ValueError("missing or inconsistent independent report")
+    return _SPLIT_FOLLOW_UP[state]
+
+
+def _check_reports(grant, fact):
+    cutoff, as_of = _instant(grant.cutoff), _instant(grant.as_of)
     for key in ("original", "close", "current"):
         row = fact[key]
         if key == "current" and row is None:
@@ -164,31 +266,18 @@ def _check_visibility(grant, fact):
         at = _instant(row["at"])
         if (
             type(row["breached"]) is not bool
+            or (
+                grant.order_id is not None
+                and not all(
+                    _amount_text(row[k])
+                    for k in ("net_delta", "exposure", "breach_amount")
+                )
+            )
             or not at <= _instant(row["published_at"]) <= as_of
             or (at <= cutoff if key == "current" else at != cutoff)
         ):
             raise ValueError("unavailable snapshot")
-
-
-def _triage(grant, fact):
-    _check_scope(grant, fact)
-    _check_visibility(grant, fact)
-    trade, original = fact["trade"], fact["original"]
-    cause, close, current = fact["cause"], fact["close"], fact["current"]
-    status = fact["close_status"]
-    if (
-        (trade is None) != (cause == "unverified")
-        or (status == "original") != (cause in {"post_cutoff", "already_included"})
-        or (
-            status == "restated"
-            and cause not in {"late_booking", "late_arrival", "snapshot_omission"}
-        )
-        or (status == "restated" and close["snapshot_id"] == grant.original_id)
-        or (status != "restated" and close != original)
-    ):
-        raise ValueError("conflicting close evidence")
-    # Record what the latest published observation shows, even if it predates
-    # the hedge. Its timing or amount cannot prove remediation or allow closure.
+    current = fact["current"]
     state = fact["current_status"]
     if current is None:
         if state != "unknown":
@@ -196,14 +285,28 @@ def _triage(grant, fact):
     elif (
         state == "unknown"
         or current["breached"] is not (state == "breached")
-        or current["snapshot_id"] in {grant.original_id, close["snapshot_id"]}
+        or current["snapshot_id"] in {grant.original_id, fact["close"]["snapshot_id"]}
     ):
         raise ValueError("conflicting current evidence")
 
+
+def _triage(grant, fact):
+    _check_scope(grant, fact)
+    _check_reports(grant, fact)
     order = grant.order
-    tracking_id = fingerprint(
-        [fact["schema"], order.owner, order.task_id, order.step_id, grant.case_id]
-    )
+    identity = [
+        fact["schema"],
+        order.owner,
+        order.task_id,
+        order.step_id,
+        grant.case_id,
+    ]
+    if grant.order_id is None:
+        follow_up = _single_follow_up(grant, fact)
+    else:
+        follow_up = _split_follow_up(grant, fact)
+        identity.append(grant.order_id)
+    tracking_id = fingerprint(identity)
     return dict(
         status="reviewed",
         fact=fact,
@@ -211,9 +314,9 @@ def _triage(grant, fact):
         receipts=[],
         tracking_id=tracking_id,
         version_id=fingerprint([tracking_id, fact]),
-        close_action=_CLOSE[status],
-        current_action=_CURRENT[state],
-        follow_up=_FOLLOW_UP[cause],
+        close_action=_CLOSE[fact["close_status"]],
+        current_action=_CURRENT[fact["current_status"]],
+        follow_up=follow_up,
     )
 
 

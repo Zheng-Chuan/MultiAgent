@@ -46,7 +46,7 @@ class OrderSubmission:
     ledger: Path
     authenticate: Callable[[str, str, str], Session | None]
     review: Callable[[dict], Review | None]
-    # Serialize final dispatch with entitlement/position changes, then withdrawals.
+    # Publication fence only. The host acquires the order directory first.
     business_guard: Callable
     journal: object | None = field(default=None)
 
@@ -125,7 +125,8 @@ class OrderSubmission:
 
         @contextmanager
         def guard():
-            with self.business_guard(), self.source.fence():
+            # Same order as wait recovery and review dispatch: directory → publication → ledger.
+            with self.source.fence(), self.business_guard():
                 yield
 
         return ScopedEventDirectory(

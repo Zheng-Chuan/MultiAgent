@@ -17,7 +17,7 @@ digest = evidence_digest(book, desk, business_date)
 
 将 `book` 置入 `Session`，将上游签发的摘要置入 `EventContext.evidence_digest`。来源拒绝访问或解析失败时，认证回调拒绝绑定。证据包含两份来源引用 `positions_ref`、`rule_ref`、带符号净额 `net_delta`、持仓快照和规则版本。这些值参与命令绑定。旧格式的账本依然可读。
 
-在 `OrderSubmission` 中将 `source.fence` 纳入 `business_guard`，同时保留权限目录的撤销保护。直接接入 `ScopedEventDirectory` 时，应在 `dispatch_guard` 组合这两项和工单目录的写锁。所有相关变更方必须遵循相同的锁顺序。审批回调在锁外执行，最终复核与写入在锁内执行。
+`OrderSubmission.source` 绑定工单目录，`business_guard` 传入 `ExposureSource.fence`。宿主先锁工单目录，再锁发布库，最后按需锁工作账本。三个库使用不同文件。接入 `ScopedEventDirectory` 时，`dispatch_guard` 也要按此顺序加锁，与等待恢复和复核通知保持一致。审批回调在锁外执行，最终复核与写入在锁内执行。
 
 ## 受信工单的直接调用
 

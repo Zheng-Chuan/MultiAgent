@@ -171,7 +171,7 @@ def test_host_submission_and_readback_bind_the_exact_question(desk, pin, grant):
     result = desk.submit_confirmed(QUESTION, inbox=inbox, publication_fence=nullcontext)
     assert result == dict(status="queued", **NOTICE)
     inbox.submit.assert_called_once()
-    inbox.lookup.assert_called_once_with(**key)
+    inbox.lookup.assert_called_once_with(**key, strict=True)
 
 
 @pytest.mark.parametrize(
@@ -217,5 +217,33 @@ def test_access_revoked_during_final_publication_check_hides_receipt(desk, pin):
         return NOTICE
 
     inbox.lookup.side_effect = lookup
+    assert desk.recover(QUESTION, inbox=inbox) == {"status": "blocked"}
+    inbox.submit.assert_not_called()
+
+
+def test_confirmation_binds_actual_request_and_directory_reviewer(desk):
+    from types import SimpleNamespace
+
+    grant = desk.resolve.return_value.grant
+    duty = SimpleNamespace(reviewer="on-call", revision=7, expires=grant.expires + 60)
+    inbox = Mock()
+    inbox.responsible.return_value = grant.order, duty
+    details = desk.confirmation_details(QUESTION, inbox=inbox)
+    inbox.responsible.assert_called_once_with(
+        subject=grant.order.subject, request_id=desk.request_id
+    )
+    assert details["question_hash"] == hashlib.sha256(QUESTION.encode()).hexdigest()
+    assert details["reviewer"] == "on-call" and details["duty_revision"] == 7
+    assert details["expires"] == grant.expires
+    inbox.authorize.assert_not_called()
+    inbox.submit.assert_not_called()
+    inbox.responsible.return_value = replace(grant.order, task_id="wrong"), duty
+    with pytest.raises(PermissionError):
+        desk.confirmation_details(QUESTION, inbox=inbox)
+
+
+def test_receipt_denied_is_never_a_signal_to_submit(desk):
+    inbox = Mock()
+    inbox.lookup.side_effect = PermissionError("reviewer no longer assigned")
     assert desk.recover(QUESTION, inbox=inbox) == {"status": "blocked"}
     inbox.submit.assert_not_called()

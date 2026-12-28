@@ -37,6 +37,40 @@ def intake(tmp_path):
     return submission, state, task["payload"]["content"]
 
 
+def test_alert_waits_for_directory_before_locking_publication(tmp_path):
+    """A concurrent recovery owns the directory. It must still be able to proceed."""
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from threading import Event
+
+    order, state, text = intake(tmp_path)
+    ticket = state["ticket"]
+    reached_directory = Event()
+
+    @contextmanager
+    def fence(name, timeout=5):
+        with closing(sqlite3.connect(tmp_path / name, timeout=timeout)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield
+
+    def directory():
+        reached_directory.set()
+        return fence("directory.db")
+
+    order.source.fence = directory
+    host = replace(order, business_guard=lambda: fence("publication.db")).bind_ticket(text)
+    task = dict(session_id=ticket.owner, task_id=ticket.task_id, payload={"content": text})
+    with ThreadPoolExecutor(1) as pool:
+        with fence("directory.db"):
+            application = pool.submit(host.execute, task, ticket.step_id, {})
+            assert reached_directory.wait(5)
+            # A reversed alert guard would already own publication and deadlock here.
+            with fence("publication.db", timeout=0):
+                assert not application.done()
+        assert application.result(timeout=5)["decision"] == "approval_requested"
+
+
 @pytest.mark.asyncio
 async def test_gateway_uses_private_assignment_not_message_identity(tmp_path, monkeypatch):
     order, state, text = intake(tmp_path)

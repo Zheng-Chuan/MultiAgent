@@ -160,6 +160,23 @@ class ReviewDesk:
         except _ERRORS:
             return denied
 
+    def confirmation_details(self, question: str, *, inbox) -> dict:
+        """Host only. Present this exact binding for consent. Do not authorize here."""
+        access, fact = self._begin(question)
+        key = self._notice_key(question, access, fact)
+        ticket, duty = inbox.responsible(
+            subject=key.pop("subject"), request_id=self.request_id
+        )
+        if vars(ticket) != vars(access.grant.order) or not self._current(access, fact):
+            raise PermissionError("assignment changed before confirmation")
+        return dict(
+            key,
+            ticket=ticket,
+            reviewer=duty.reviewer,
+            duty_revision=duty.revision,
+            expires=min(duty.expires, access.grant.expires),
+        )
+
     def submit_confirmed(self, question, *, inbox, publication_fence):
         """Host-only command. RiskData checks independent confirmation under both fences."""
         return self._notice(question, inbox, publication_fence, submit=True)
@@ -189,7 +206,7 @@ class ReviewDesk:
                 submitted = inbox.submit(
                     **key, verify=verify, publication_fence=publication_fence
                 )
-            actual = inbox.lookup(**key)
+            actual = inbox.lookup(**key, strict=True)
             if not verify():
                 return denied
             if (

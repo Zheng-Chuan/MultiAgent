@@ -111,6 +111,7 @@ investigation = inquire_hedge(
 
 - 两个读者各自使用获授权的身份，核对同一台账版本和观察时点。默认按已知事实和固定顺序查询。若为当前请求启用模型，宿主可传入 `partial(investigate, agent=approved_client)`，只在可选方向多于一个时使用。外发问句须符合数据授权范围。
 - 最多查询成交、委托、持仓三个不同主题。每次补证都重新核对分派和主单，交付时比对查询顺序、原件、缺失项和程序复算结果。`version_id` 标识主单观察。补证可独立换版，复核时必须另存 `report.cards` 的版本与摘要，不能只按主单号复用旧解释。
+- 宿主独立核对报告、证据卡和每项归因。按已核实的字段检查完整正文，包括反事实中的“移除此项后”和真实风险的区别。正文被替换、追加销警结论或改写数字时返回 `blocked`。调整受控模板时应同时核对两端实现和[故障注入测试](../tests/unit/test_hedge_inquiry.py)。
 - `investigated` 表示只读调查已执行。`report.stop` 为 `budget` 时还有未查材料，为 `missing` 时已查完但仍缺证，为 `complete` 时四个假设均可判定。三者都不触发审批、待办写入或销警。`blocked` 不带工单材料，`not_applicable` 表示当前没有已核实的持续超限。
 
 一笔原委托 150、累计成交 150 且无作废的工单，仍可能超出 59.50。先看原仓加完整委托能否回到限额内，再查偏差，避免把委托规模问题归到执行环节。
@@ -225,7 +226,7 @@ answer = desk.ask(question, propose=partial(propose, agent=client))
 
 ### 确认、入箱与恢复
 
-1. 由独立的可信入口核对当前工单、接收人、原始提问和发布版本。明确确认后，按 RiskData 的 `ReviewInbox.authorize` 约定绑定上述内容和授权到期时间。宿主不得将此入口作为问答工具。
+1. 受信排班源先在 RiskData 登记工单的复核人和班次版本。独立确认入口调用 `details = desk.confirmation_details(question, inbox=inbox)`，从认证分派和当班记录读取收件人，绑定原始提问摘要和当前发布版本。向本人展示工单、原文、收件人、依据版本和有效期。仅在本人明确确认后使用服务端保留的同一份 `inbox.authorize(**details)` 参数，禁止从用户回传的字段或模型回答重建。无排班、已换岗或旧权限均须停止。
 2. 调用 `desk.submit_confirmed(question, inbox=inbox, publication_fence=partial(publication_fence, source_db))`。先锁定权限目录，再锁定发布库，锁内只做本地读回和提交。目录与发布库使用不同文件。任一方撤权、换版、提问改写或工单关闭都会使旧确认失效。
 3. `queued` 表示待办已写入本地复核收件箱且读回一致。它不证明有人读过消息或已经复核。响应丢失时保留 `unconfirmed`，新会话调用 `desk.recover(question, inbox=inbox)`，不靠重新提交判断是否成功。`blocked` 表示当前请求无权继续或依据不可用，历史回执仍由账本保留。
 

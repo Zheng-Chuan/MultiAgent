@@ -26,6 +26,8 @@ PYTHONPATH=src python -m pytest -q tests/unit/test_review_request.py
 
 ## 怎样读历史成绩
 
+12 月 28 日的开发集仍为 15 个任务各执行 3 次。第 35 轮按 7 个业务家族冻结，对照[逐项写入、撤权与重复提交](docs/exposure-recovery.md#exposure-probe)的实际回执。没有重新计分。
+
 第 25 轮有可信工单的开发试验中，意图识别和原始任务完成各通过 42/45，两项在同一次执行中均通过 39/45。无工单基线为 33/45。每组包含 15 个场景各 3 次执行。
 
 [早期对照](docs/baselines.md) · [v0.17.0 发布记录](docs/releases/v0.17.0.md) · [GitHub Release](https://github.com/Zheng-Chuan/MultiAgent/releases/tag/v0.17.0)

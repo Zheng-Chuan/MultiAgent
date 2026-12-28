@@ -61,3 +61,28 @@ PYTHONPATH=src:. RISKAGENT_CONTROL_PLANE_REACT=false python -m pytest -q \
 ```
 
 故障注入使用临时账本与内存告警仓库，覆盖持票前后中断、接管、撤权、数据变化以及丢回执。它不能证明生产 MySQL、跨主机锁或模型业务表现。
+
+<a id="exposure-probe"></a>
+## 第 35 轮 · 题目隔离与单变量核验
+
+12 月 28 日的历史完成率来自 15 个开发任务各执行 3 次。按业务目的合并后涉及 7 个家族。例如查询持仓和强调只读的持仓查询应留在同一分区。审批申请、批准后执行和审批恢复也放在同一组，尽管它们的预期终态不同。21 个开发任务都已曝光，剩余 6 个仅用于检查独立验收集是否混入旧题。
+
+```sh
+python scripts/exposure_probe.py --families
+python scripts/exposure_probe.py --families --all-dev
+PYTHONPATH=src python -m pytest -q tests/unit/test_exposure_probe.py
+```
+
+前两条命令仅读取开发题库，输出 JSONL。默认输出历史 15 题，第二条覆盖全部 21 题、8 个家族。每条只有题号、家族和原始 `task.content` 的 UTF-8 SHA-256。分组独立于评分，摘要只能识别原文重复，改写须按来源和业务意图沿用原家族。
+
+**敞口核验**　在独立进程中串行调用 `scripts.exposure_probe.probe(case, book=...)`。跨仓调用传入 RiskData 的合成 `ExposureSource.book`。省略时用本地单持仓样例。固定交易台为 Equity Derivatives，日期为 2025-08-14，标的为 IDX，币种为 CNY。输入只包含以下四个字段。
+
+| 字段 | 语义 |
+|---|---|
+| `net_cents`、`limit_cents` | 带符号净 Delta 和正限额，以百分之一单位的整数表达。与账本不符即停止 |
+| `authorized` | 审批时复核人是否仍有该交易台的权限 |
+| `prior_alert` | 先经授权完成同一笔写入，再重放同一审批请求。仅适用于已超限案例 |
+
+调用原有 `AlertDialogue.turn` 和 `review`，用一次性测试身份提供确定的审批意见。工具通过仓库 SQL 写入隔离的 SQLite 内存库。核对处理前后的行数、持久化超限量、回执和读回结果。限额 500.00 时，正负 500.00 均不触发，正负 500.01 均须复核。撤权时不可写入，即使已有记录也不能靠缓存复用授权。
+
+此检查临时替换数据库连接和进程内缓存，禁止加载到在线服务。它只覆盖同一会话的决策和副作用，不衡量模型泛化、重启后去重或生产数据库行为。

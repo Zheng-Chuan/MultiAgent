@@ -233,7 +233,7 @@ answer = desk.ask(question, propose=partial(propose, agent=client))
 详情见[宿主测试](../tests/unit/test_review_request.py)。原有只读入口保持兼容。
 
 <a id="market-inquiry"></a>
-## 行情突变和前后台估值差异
+## 行情突变、前后台估值差异和保证金追缴
 
 “昨天到今天持仓没变，敞口却翻倍，先核对哪份材料？”宿主先拿当前工单对应的报告。RiskData 每读一项就重新判断缺少的证据。若有多个可选方向，MixedRAG 在允许的选项里排序。只剩一个选项时直接读取。缺件、发现异常、完成归因或达到读取上限时停止。
 
@@ -241,6 +241,7 @@ answer = desk.ask(question, propose=partial(propose, agent=client))
 |---|---|---|
 | `market` | 持仓、主行情、独立报价、汇率 | 异常或来源冲突时停止认定真实风险 |
 | `valuation` | 前台输入、风控输入、交易条款 | 由 RiskData 重算，无法解释的差额留待复核 |
+| `margin` | 协议、组合估值、抵押品明细、入账台账 | 有争议时只提供核查结果。申请复核需[独立授权](#margin-review) |
 
 接入 [run_market_ticket](../src/riskagent_backend/orchestration/backend_workflow.py) 时，可信服务每次通过 `resolve()` 返回当前唯一的 [MarketAssignment](../src/riskagent_backend/orchestration/market_inquiry.py)，撤权或无法唯一匹配时返回空。沿用 `WorkOrder`，步骤固定为 `investigate`。业务日期等于观察时点所在时区的日期。分派包含 `expires`（Unix 秒）、`revision` 和 `scope`。范围绑定 `case_id`、`desk`、`trade_id`、带偏移量的 `as_of`、`currency`（USD）、`kind` 与 `synthetic`。工单、数据权限和发布者均由宿主确定。用户只提供问题。
 
@@ -269,4 +270,44 @@ result = await run_market_ticket(
 
 ```sh
 PYTHONPATH=src:. python -m pytest -q tests/unit/test_market_inquiry.py
+```
+
+<a id="margin-review"></a>
+## 追保金额相符后，怎样申请人工复核？
+
+例如对手方要求追加 50 美元，协议的最低转移金额（MTA）恰好是 50 美元。先用上面的 `run_market_ticket` 核对。工单设 `kind="margin"`，`trade_id` 表示净额结算组。仅支持 `synthetic=True` 的美元合成案例。报告、协议、组合、抵押品和台账分别由五个独立来源发布。
+
+- 即使净额相同，逐笔估值差异互相抵消时仍要调查。出现估值争议、在途交付或账实不符时，分析师可查看 `finding` 和来源引用。调查不会创建申请。缺件或证据异常时先补证。
+- 内外部复算与报告均为 50 美元，抵押品已入账、无在途余额，RiskData 判定 `matched/request_review` 时，宿主可以另外申请人工复核。若低于 MTA 或无需追缴，则不能申请。
+
+可信宿主提供独立的 `resolve_submit()`。它必须从权限服务取得 `step_id="request_review"` 的当前分派。两份授权的归属方、办理人、任务、业务日期和全部范围字段必须相同，各自检查版本和到期时间。不得从调查权复制出提交权。提交函数不接收聊天内容、用户填报的金额或先前的调查结果。
+
+```python
+from contextlib import contextmanager
+from risk_exposure import publication_fence
+from riskagent_backend.orchestration.margin_review import request_margin_review
+
+@contextmanager
+def fence():
+    with authority_fence(), publication_fence(db):
+        yield
+
+receipt = request_margin_review(
+    db=application_db, resolve=current_assignment, resolve_submit=current_submit_assignment,
+    open_session=open_session, assess=assess, fence=fence,
+)
+```
+
+沿用上文的 `open_session` 和 RiskData `assess`。宿主依次锁定权限目录和证据发布库 `db`，两者的写方也须遵守相同的锁约定。锁内使用本地回调，重新读取五份原件、复算并核实分派。独立文件 `application_db` 在写入时取得 SQLite 写锁，提交前再次核对两份授权。全程不调用模型。
+
+| 返回值 | 能确认的事实 |
+|---|---|
+| `pending` | 已从 `margin_applications` 读回提交后的申请编号、金额和币种。仅待人工复核，未批准、未划款、未销单 |
+| `blocked` | 当前请求未通过核验。原有申请保留 |
+| `unconfirmed` | 提交或读回未能确认。可在授权和证据仍有效时用同一工单重试 |
+
+同一 `owner` 和 `task_id` 只能有一条申请。重试时重新核验全部原件。办理人、分派版本、范围、证据引用或复算结果改变时，原工单不能覆盖记录或再建申请。该保证限于同一个本地申请库。
+
+```sh
+PYTHONPATH=src:. python -m pytest -q tests/unit/test_market_inquiry.py tests/unit/test_margin_review.py
 ```

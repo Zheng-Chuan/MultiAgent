@@ -13,6 +13,7 @@
 | 请求如何进入工作流 | [服务入口](src/riskagent_backend/server.py) → [任务分派](src/riskagent_backend/orchestration/backend_workflow.py) |
 | 谁能调用哪些工具 | [角色](src/riskagent_backend/proactive_agents/roles.py) → [任务图](src/riskagent_backend/orchestration/task_graph_executor.py) → [执行检查](src/riskagent_backend/orchestration/tool_executor.py) |
 | 行情突变或估值差异该先查什么 | [只读行情与估值调查](docs/hedge-review.md#market-inquiry) |
+| 追保金额有争议怎么办，何时能提交复核 | [保证金调查与复核申请](docs/hedge-review.md#margin-review) |
 | 何时允许实际写入 | [委托语义](docs/delegation.md) · [已认证待办](docs/AUTHENTICATED_INTAKE.md) · [故障恢复](docs/exposure-recovery.md) |
 
 [对冲超限复核](docs/hedge-review.md)需要宿主绑定工单、证据和独立确认。联调中的本地待办回执只证明入队，不能据此宣告对方接手或风险解除。

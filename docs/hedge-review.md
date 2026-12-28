@@ -231,3 +231,42 @@ answer = desk.ask(question, propose=partial(propose, agent=client))
 3. `queued` 表示待办已写入本地复核收件箱且读回一致。它不证明有人读过消息或已经复核。响应丢失时保留 `unconfirmed`，新会话调用 `desk.recover(question, inbox=inbox)`，不靠重新提交判断是否成功。`blocked` 表示当前请求无权继续或依据不可用，历史回执仍由账本保留。
 
 详情见[宿主测试](../tests/unit/test_review_request.py)。原有只读入口保持兼容。
+
+<a id="market-inquiry"></a>
+## 行情突变和前后台估值差异
+
+“昨天到今天持仓没变，敞口却翻倍，先核对哪份材料？”宿主先拿当前工单对应的报告。RiskData 每读一项就重新判断缺少的证据。若有多个可选方向，MixedRAG 在允许的选项里排序。只剩一个选项时直接读取。缺件、发现异常、完成归因或达到读取上限时停止。
+
+| 已分派事项 | 报告之后的可选材料 | 处置边界 |
+|---|---|---|
+| `market` | 持仓、主行情、独立报价、汇率 | 异常或来源冲突时停止认定真实风险 |
+| `valuation` | 前台输入、风控输入、交易条款 | 由 RiskData 重算，无法解释的差额留待复核 |
+
+接入 [run_market_ticket](../src/riskagent_backend/orchestration/backend_workflow.py) 时，可信服务每次通过 `resolve()` 返回当前唯一的 [MarketAssignment](../src/riskagent_backend/orchestration/market_inquiry.py)，撤权或无法唯一匹配时返回空。沿用 `WorkOrder`，步骤固定为 `investigate`。业务日期等于观察时点所在时区的日期。分派包含 `expires`（Unix 秒）、`revision` 和 `scope`。范围绑定 `case_id`、`desk`、`trade_id`、带偏移量的 `as_of`、`currency`（USD）、`kind` 与 `synthetic`。工单、数据权限和发布者均由宿主确定。用户只提供问题。
+
+同进程接入示例需要在宿主安装三个配套模块。异步入口会在工作线程调用服务，宿主应使用线程安全的权限查询和按请求创建的读取会话。同步宿主可以直接调用 `inquire_market`。
+
+```python
+from market_review import MarketSource, assess, describe
+from riskagent_agenticrag.tools.market import MarketSession
+from riskknowledgegraph_graphrag.market import planner
+from riskagent_backend.orchestration.backend_workflow import run_market_ticket
+
+def open_session(*, scope):
+    source = MarketSource(db, reader, publishers, scope)
+    return MarketSession(scope=scope, read=source, publishers=publishers)
+
+result = await run_market_ticket(
+    resolve=current_assignment, open_session=open_session,
+    assess=assess, choose=planner(), describe=describe, question=question,
+)
+```
+
+- 每次请求新建选择器，默认无需模型。选择器只收到问题、调查类别和候选主题。模型意见不能指定工单、重复读取、追加动作或填报结论。宿主负责确认问题文本是否允许外发。
+- `budget` 取 1 至 5，报告和缺失的来源均计一次。交付前 AgenticRAG 另外重读已尝试的来源，包括缺失项。每次取证前后、最终复核前后检查同一份分派。改派、撤权、证据变化、越界选择或服务失败时返回 `blocked`，不带草稿或引用。
+- `investigated` 只说明完成了本次只读尝试。查看 `finding.status` 区分待补证、数据问题、待复核、已解释或一致。`trace` 记录尝试顺序，`citations` 仅列取得的来源。所有结果均为 `read_only=True`、`closed=False`。不会更改告警、审批、资金或交易。
+- 这是供已认证宿主显式调用的入口。普通聊天和对冲复核沿用原路径。读回与授权复查有先后顺序，未提供跨服务原子快照。
+
+```sh
+PYTHONPATH=src:. python -m pytest -q tests/unit/test_market_inquiry.py
+```

@@ -82,6 +82,18 @@ async def run_scoped_alert(*, task: dict[str, Any], directory) -> dict[str, Any]
     return await run_user_task(task=request, alert_host=host)
 
 
+async def run_market_ticket(*, resolve, open_session, assess, choose, describe, question, budget=5):
+    """Server-bound review only. A client task cannot select a desk or enable this route."""
+    import asyncio
+
+    from .market_inquiry import inquire_market
+
+    return await asyncio.to_thread(
+        inquire_market, resolve=resolve, open_session=open_session, assess=assess,
+        choose=choose, describe=describe, question=question, budget=budget,
+    )
+
+
 async def run_alert_ticket(*, host, owner: str, task_id: str, step_id: str):
     """Dispatch a service-owned ticket, including recovery of an original hold.
 
@@ -130,4 +142,4 @@ async def start_from_event(
     )
 
 
-__all__ = ["submit_user_task", "run_user_task", "run_scoped_alert", "run_alert_ticket", "start_from_event"]
+__all__ = ["submit_user_task", "run_user_task", "run_scoped_alert", "run_alert_ticket", "run_market_ticket", "start_from_event"]

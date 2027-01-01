@@ -115,3 +115,36 @@ def test_desk_column_is_not_a_filter(monkeypatch, text):
     assert position_scope.bind_position_query(dict(content=text), "query_all_positions", {}) == (
         "query_positions_by_trader", {"trader_id": "TRADER-812"})
     assert position_scope.bind_position_query(dict(content="TRADER-812 in the Unknown desk"), "query_all_positions", {}) is None
+
+
+def test_named_desk_never_falls_back_to_bound_context(monkeypatch):
+    from riskagent_backend.orchestration import position_scope
+    monkeypatch.setattr(position_scope, "fetch_position_desks", lambda: ["东区", "西区", "Rates"])
+    context = {"desk": "东区"}
+    for text in ("西区交易台持仓", "未知交易台敞口", "Rates desk", "Unknown desk"):
+        assert position_scope.bind_position_query(dict(content=text, context=context), QUERY, {}) is None
+    for text in ("检查该交易台敞口", "Show current desk positions"):
+        assert position_scope.bind_position_query(dict(content=text, context=context), QUERY, {}) == (QUERY, context)
+    assert position_scope.bind_position_query(dict(context=context), QUERY, {"desk": "Rates"}) is None
+
+
+def test_discovery_keeps_only_unambiguous_trader_inputs():
+    from riskagent_backend.orchestration.tool_inputs import available_reads
+    name = ("query_positions_by_trader",)
+    assert available_reads(name, {"content": "查TRADER-821的交易"}) == name
+    assert available_reads(name, {"content": "TRADER-821 和 TRADER-413"}) == ()
+    assert available_reads(name, {"content": "TRADER-821", "context": {"trader_id": "TRADER-413"}}) == ()
+
+
+def test_historical_scalar_summary_is_not_a_live_position_receipt():
+    executor = TaskGraphExecutor(delegate_handlers={})
+    data = {"trader_id": "TRADER-872", "net_delta": 7.5}
+    item = dict(tool_name="query_positions_by_trader", command_id="old", outputs=data)
+    def summarize(receipt):
+        return executor._build_fallback_final_output(task={}, delegate_results={}, receipts=[receipt])
+    old = summarize(item)
+    assert "未核验" in old["summary"] and not old["task_graph_completed"]
+    assert "position_pages" not in show(old)
+    for extra in ({"status": "blocked"}, {"ok": False}, {"outputs": dict(data, private_note="hidden")}):
+        summary = summarize(dict(item, **extra))["summary"]
+        assert "TRADER-872" not in summary and "hidden" not in summary

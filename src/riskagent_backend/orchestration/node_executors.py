@@ -15,7 +15,7 @@ from typing import Any, Awaitable, Callable
 
 from riskagent_backend.services import alert_preflight
 from riskagent_backend.services.position_report import POSITION_QUERIES
-from riskagent_backend.orchestration.position_scope import bind_position_query
+from riskagent_backend.orchestration.position_scope import bind_position_query, trader_ids
 from riskagent_backend.contracts.agent_messages import validate_agent_receipt
 from riskagent_backend.contracts.approval import (
     build_approval_summary_text,
@@ -343,11 +343,20 @@ class NodeExecutor:
         )
         content = str(payload.get("content") or task.get("content") or "").strip()
 
-        if tool_name == "monitor_desk_exposure" and not str(filled.get("desk") or "").strip():
+        # Capability discovery runs before dispatch, without a database lookup.
+        # Binding still checks the selected tool against the original request.
+        if tool_name == "query_positions_by_trader" and not str(filled.get("trader_id") or "").strip():
+            candidates = trader_ids(content)
+            trader = ctx.get("trader_id")
+            if isinstance(trader, str) and trader.strip() and not candidates:
+                filled["trader_id"] = trader.strip()
+            elif len(candidates) == 1 and (not trader or str(trader).strip().upper() in candidates):
+                filled["trader_id"] = candidates.pop()
+        elif tool_name in {"query_positions_by_desk", "monitor_desk_exposure"} and not str(filled.get("desk") or "").strip():
             desk = ctx.get("desk")
             if isinstance(desk, str) and desk.strip():
                 filled["desk"] = desk.strip()
-            else:
+            elif tool_name == "monitor_desk_exposure":
                 for cand in ("Equity", "Rates", "FX", "Credit", "Commodities"):
                     if re.search(rf"\b{cand}\b", content, re.IGNORECASE):
                         filled["desk"] = cand

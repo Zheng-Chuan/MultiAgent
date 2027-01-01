@@ -21,7 +21,7 @@ from typing import Any, Awaitable, Callable
 
 from riskagent_backend.contracts.task_graph import normalize_task_graph, valid_condition
 from riskagent_backend.orchestration.node_executors import NodeExecutor, receipt_status
-from riskagent_backend.services.position_report import POSITION_QUERIES, in_scope
+from riskagent_backend.services.position_report import POSITION_QUERIES, in_scope, legacy_delta_summary
 from riskagent_backend.services.alert_preflight import HistoricalBook
 from riskagent_backend.orchestration.tool_executor import execute_agent_command  # noqa: F401
 from riskagent_backend.orchestration.tool_registry import hosted_alert_owner
@@ -785,6 +785,9 @@ class TaskGraphExecutor:
                 tool_name = receipt.get("tool_name")
                 outputs = receipt.get("outputs") if receipt.get("outputs") is not None else receipt.get("output")
                 summary_text = f"tool {tool_name} {receipt_status(receipt)} cmd:{command_id}"
+                legacy = legacy_delta_summary(receipt)
+                if legacy:
+                    summary_text = f"{legacy} cmd:{command_id}"
                 node_outputs[command_id] = {
                     "summary": summary_text,
                     "receipt_status": receipt_status(receipt),

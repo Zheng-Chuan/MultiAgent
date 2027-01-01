@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 SCOPES = {"query_positions_by_trader": "trader_id", "query_positions_by_desk": "desk", "query_all_positions": None}
@@ -14,6 +15,22 @@ def _label(value: Any) -> bool:
 
 def _amount(value: Any) -> bool:
     return value is None or (type(value) in (int, float) and math.isfinite(value))
+
+
+def legacy_delta_summary(receipt: dict) -> str | None:
+    """Preserve only the two historical scalar fields, never rows or a success state."""
+    if receipt.get("tool_name") != "query_positions_by_trader" or any(
+        k in receipt for k in ("ok", "status", "error", "approval_state", "side_effect")
+    ):
+        return None
+    data = receipt.get("outputs")
+    if not isinstance(data, dict) or set(data) != {"trader_id", "net_delta"}:
+        return None
+    trader, delta = data["trader_id"], data["net_delta"]
+    if (not _label(trader) or not re.fullmatch(r"[A-Za-z0-9_.-]+", trader)
+            or trader.lower().startswith("sk-") or delta is None or not _amount(delta)):
+        return None
+    return f"历史汇总（未核验） {trader} · 净 Delta {delta}"
 
 
 def in_scope(action: str, receipt: dict, data: dict) -> bool:

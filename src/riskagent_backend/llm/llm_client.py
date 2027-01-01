@@ -161,6 +161,35 @@ def _resolve_model_and_thinking(
     return used_model, use_thinking
 
 
+async def _response_object(resp: aiohttp.ClientResponse) -> dict[str, Any]:
+    """Both endpoints require an HTTP success with a JSON object."""
+    if not 200 <= resp.status < 300:
+        raise LLMError(code="UPSTREAM_BAD_STATUS", message=await resp.text(), status_code=int(resp.status))
+    try:
+        data = await resp.json()
+    except Exception as exc:
+        raise LLMError(
+            code="UPSTREAM_BAD_RESPONSE", message="响应不是合法 JSON", status_code=int(resp.status), cause=exc,
+        ) from exc
+    if not isinstance(data, dict):
+        raise LLMError(code="UPSTREAM_BAD_RESPONSE", message="响应 JSON 不是对象", status_code=int(resp.status))
+    return data
+
+
+def _upstream_error(exc: Exception) -> LLMError:
+    if isinstance(exc, LLMError):
+        return exc
+    # aiohttp's server timeout is also a ClientError. Keep the old precedence.
+    code = "UPSTREAM_UNAVAILABLE" if isinstance(exc, aiohttp.ClientError) else "UPSTREAM_TIMEOUT"
+    return LLMError(code=code, message=str(exc), cause=exc)
+
+
+def _can_retry(error: LLMError, attempt: int, limit: int) -> bool:
+    return attempt + 1 < limit and error.code in (
+        "UPSTREAM_UNAVAILABLE", "UPSTREAM_TIMEOUT", "UPSTREAM_BAD_STATUS",
+    )
+
+
 class LlmClient:
     """LLM 异步客户端."""
 
@@ -319,42 +348,12 @@ class LlmClient:
 
         max_attempts = max(1, int(os.getenv("LLM_MAX_ATTEMPTS", "3")))
         backoff_base = float(os.getenv("LLM_RETRY_BACKOFF_BASE", "1.0"))
-        last_error: Optional[LLMError] = None
 
         try:
             for attempt in range(max_attempts):
                 try:
                     async with client.post(url, headers=headers, json=payload) as resp:
-                        if resp.status < 200 or resp.status >= 300:
-                            text = await resp.text()
-                            err = LLMError(
-                                code="UPSTREAM_BAD_STATUS",
-                                message=text,
-                                status_code=int(resp.status),
-                            )
-                            # 5xx 或 429 可重试
-                            if (resp.status >= 500 or resp.status == 429) and attempt < max_attempts - 1:
-                                last_error = err
-                                await asyncio.sleep(min(30.0, backoff_base * (2 ** attempt)))
-                                continue
-                            raise err
-
-                        try:
-                            data = await resp.json()
-                        except Exception as e:
-                            raise LLMError(
-                                code="UPSTREAM_BAD_RESPONSE",
-                                message="响应不是合法 JSON",
-                                status_code=int(resp.status),
-                                cause=e,
-                            ) from e
-
-                        if not isinstance(data, dict):
-                            raise LLMError(
-                                code="UPSTREAM_BAD_RESPONSE",
-                                message="响应 JSON 不是对象",
-                                status_code=int(resp.status),
-                            )
+                        data = await _response_object(resp)
                         data = _normalize_response_payload(data)
 
                         # 空正文防线: 主推理模型被 reasoning_content 吃满输出时，自动降级快模型重试一次
@@ -448,10 +447,9 @@ class LlmClient:
 
                         return data
 
-                except LLMError as e:
-                    last_error = e
-                    retryable = e.code in ("UPSTREAM_UNAVAILABLE", "UPSTREAM_TIMEOUT", "UPSTREAM_BAD_STATUS")
-                    if retryable and attempt < max_attempts - 1:
+                except (LLMError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    error = _upstream_error(exc)
+                    if _can_retry(error, attempt, max_attempts):
                         await asyncio.sleep(min(30.0, backoff_base * (2 ** attempt)))
                         continue
                     try:
@@ -467,60 +465,13 @@ class LlmClient:
                             cached=False,
                             start_time_ns=_start_time_ns,
                             ok=False,
-                            error_message=str(e),
+                            error_message=str(error),
                         )
                     except Exception:
                         pass
-                    raise
-                except aiohttp.ClientError as e:
-                    last_error = LLMError(code="UPSTREAM_UNAVAILABLE", message=str(e), cause=e)
-                    if attempt < max_attempts - 1:
-                        await asyncio.sleep(min(30.0, backoff_base * (2 ** attempt)))
-                        continue
-                    try:
-                        from riskagent_backend.observability.otel_genai import record_llm_span
-
-                        record_llm_span(
-                            model=used_model,
-                            base_url=self._base_url,
-                            temperature=float(temperature),
-                            max_tokens=max_tokens,
-                            agent_name=agent_name,
-                            stage=stage,
-                            cached=False,
-                            start_time_ns=_start_time_ns,
-                            ok=False,
-                            error_message=str(last_error),
-                        )
-                    except Exception:
-                        pass
-                    raise last_error
-                except asyncio.TimeoutError as e:
-                    last_error = LLMError(code="UPSTREAM_TIMEOUT", message=str(e), cause=e)
-                    if attempt < max_attempts - 1:
-                        await asyncio.sleep(min(30.0, backoff_base * (2 ** attempt)))
-                        continue
-                    try:
-                        from riskagent_backend.observability.otel_genai import record_llm_span
-
-                        record_llm_span(
-                            model=used_model,
-                            base_url=self._base_url,
-                            temperature=float(temperature),
-                            max_tokens=max_tokens,
-                            agent_name=agent_name,
-                            stage=stage,
-                            cached=False,
-                            start_time_ns=_start_time_ns,
-                            ok=False,
-                            error_message=str(last_error),
-                        )
-                    except Exception:
-                        pass
-                    raise last_error
-
-            if last_error is not None:
-                raise last_error
+                    if error is exc:
+                        raise
+                    raise error
             raise LLMError(code="UNKNOWN", message="max retries exceeded")
         finally:
             if should_close:
@@ -590,43 +541,12 @@ class LlmClient:
 
         max_attempts = max(1, int(os.getenv("LLM_MAX_ATTEMPTS", "3")))
         backoff_base = float(os.getenv("LLM_RETRY_BACKOFF_BASE", "1.0"))
-        last_error: Optional[LLMError] = None
 
         try:
             for attempt in range(max_attempts):
                 try:
                     async with client.post(url, headers=headers, json=payload) as resp:
-                        if resp.status < 200 or resp.status >= 300:
-                            resp_text = await resp.text()
-                            err = LLMError(
-                                code="UPSTREAM_BAD_STATUS",
-                                message=resp_text,
-                                status_code=int(resp.status),
-                            )
-                            # 5xx 或 429 可重试
-                            if (resp.status >= 500 or resp.status == 429) and attempt < max_attempts - 1:
-                                last_error = err
-                                await asyncio.sleep(min(30.0, backoff_base * (2 ** attempt)))
-                                continue
-                            raise err
-
-                        try:
-                            data = await resp.json()
-                        except Exception as e:
-                            raise LLMError(
-                                code="UPSTREAM_BAD_RESPONSE",
-                                message="响应不是合法 JSON",
-                                status_code=int(resp.status),
-                                cause=e,
-                            ) from e
-
-                        if not isinstance(data, dict):
-                            raise LLMError(
-                                code="UPSTREAM_BAD_RESPONSE",
-                                message="响应 JSON 不是对象",
-                                status_code=int(resp.status),
-                            )
-
+                        data = await _response_object(resp)
                         # 提取 embedding 向量
                         embedding_data = data.get("data")
                         if not isinstance(embedding_data, list) or not embedding_data:
@@ -677,28 +597,14 @@ class LlmClient:
 
                         return [float(x) for x in embedding]
 
-                except LLMError as e:
-                    last_error = e
-                    retryable = e.code in ("UPSTREAM_UNAVAILABLE", "UPSTREAM_TIMEOUT", "UPSTREAM_BAD_STATUS")
-                    if retryable and attempt < max_attempts - 1:
+                except (LLMError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    error = _upstream_error(exc)
+                    if _can_retry(error, attempt, max_attempts):
                         await asyncio.sleep(min(30.0, backoff_base * (2 ** attempt)))
                         continue
-                    raise
-                except aiohttp.ClientError as e:
-                    last_error = LLMError(code="UPSTREAM_UNAVAILABLE", message=str(e), cause=e)
-                    if attempt < max_attempts - 1:
-                        await asyncio.sleep(min(30.0, backoff_base * (2 ** attempt)))
-                        continue
-                    raise last_error
-                except asyncio.TimeoutError as e:
-                    last_error = LLMError(code="UPSTREAM_TIMEOUT", message=str(e), cause=e)
-                    if attempt < max_attempts - 1:
-                        await asyncio.sleep(min(30.0, backoff_base * (2 ** attempt)))
-                        continue
-                    raise last_error
-
-            if last_error is not None:
-                raise last_error
+                    if error is exc:
+                        raise
+                    raise error
             raise LLMError(code="UNKNOWN", message="max retries exceeded")
         finally:
             if should_close:

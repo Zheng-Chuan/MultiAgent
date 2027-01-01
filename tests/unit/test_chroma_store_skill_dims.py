@@ -5,17 +5,10 @@ upsert_skill_embedding 应删除并重建 collection 后重试一次.
 """
 from __future__ import annotations
 
-import sys
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_ROOT = _PROJECT_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
 
 from riskagent_backend.knowledge.chroma_store import ChromaVectorStore  # noqa: E402
 

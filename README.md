@@ -2,6 +2,8 @@
 
 把交易台的风险请求交给合适的角色处理。服务区分咨询、申请审批和获批后执行，按工单权限调用工具，凭业务记录确认结果。
 
+**2027-01-01 维护**　[持仓查询如何限定范围、交付完整明细](docs/running.md#maintenance-20270101)。查询前核对交易员或交易台，执行后从成功的只读回执生成持仓页。工作台在“产出物”展示明细。
+
 [本地运行与 API](docs/running.md) · [执行流程](docs/execution.md) · [文档索引](docs/README.md) · [前端工作台](https://github.com/Zheng-Chuan/RiskAgent-FrontEnd)
 
 ## 一笔告警怎么处理

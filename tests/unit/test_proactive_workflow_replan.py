@@ -1,32 +1,27 @@
 import asyncio
 import pytest
-import sys
 from unittest.mock import patch
-from pathlib import Path
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_ROOT = _PROJECT_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
 
 from riskagent_backend.proactive_agents import ProactiveAgentResult
 from riskagent_backend.orchestration.proactive_workflow import ProactiveBackEndWorkflow
 from riskagent_backend.orchestration.workflow_resume import validate_resume_request_completeness
 
 
+async def _noop():
+    return None
+
+
+def _intent(kind):
+    async def recognize(*, task, metadata=None):
+        return ProactiveAgentResult(ok=True, output={"primary_intent_type": kind})
+
+    return recognize
+
+
 @pytest.mark.parametrize("accept_revision", [True, False])
 def test_proactive_workflow_replans_when_critic_rejects(accept_revision):
     workflow = ProactiveBackEndWorkflow()
     calls = {"orchestrate": 0, "reviews": 0, "old": 0, "revised": 0}
-
-    async def _noop():
-        return None
-
-    async def _fake_intent(*, task, metadata=None):
-        return ProactiveAgentResult(
-            ok=True,
-            output={"primary_intent_type": "analyze_risk"},
-        )
 
     async def _fake_orchestrate(*, task, context=None):
         calls["orchestrate"] += 1
@@ -101,7 +96,7 @@ def test_proactive_workflow_replans_when_critic_rejects(accept_revision):
         )
 
     workflow.start_agents = _noop
-    workflow._intent_agent.recognize = _fake_intent
+    workflow._intent_agent.recognize = _intent("analyze_risk")
     workflow._orchestrator_agent.orchestrate = _fake_orchestrate
     workflow._critic_agent.review = _fake_critic
     workflow._engineer_agent.analyze_task = _fake_engineer
@@ -149,15 +144,6 @@ def test_proactive_workflow_replans_when_critic_rejects(accept_revision):
 def test_proactive_workflow_runtime_replans_after_tool_failure():
     workflow = ProactiveBackEndWorkflow()
     calls = {"orchestrate": 0}
-
-    async def _noop():
-        return None
-
-    async def _fake_intent(*, task, metadata=None):
-        return ProactiveAgentResult(
-            ok=True,
-            output={"primary_intent_type": "runtime_replan"},
-        )
 
     async def _fake_orchestrate(*, task, context=None):
         calls["orchestrate"] += 1
@@ -225,7 +211,7 @@ def test_proactive_workflow_runtime_replans_after_tool_failure():
         )
 
     workflow.start_agents = _noop
-    workflow._intent_agent.recognize = _fake_intent
+    workflow._intent_agent.recognize = _intent("runtime_replan")
     workflow._orchestrator_agent.orchestrate = _fake_orchestrate
     workflow._critic_agent.review = _fake_critic
     workflow._analyst_agent.analyze_task = _fake_analyst
@@ -250,15 +236,6 @@ def test_proactive_workflow_can_resume_from_failed_step():
     workflow = ProactiveBackEndWorkflow()
     calls = {"engineer": 0, "analyst": 0}
 
-    async def _noop():
-        return None
-
-    async def _fake_intent(*, task, metadata=None):
-        return ProactiveAgentResult(
-            ok=True,
-            output={"primary_intent_type": "resume_analysis"},
-        )
-
     async def _fake_engineer(*, task, context=None):
         calls["engineer"] += 1
         return ProactiveAgentResult(
@@ -271,7 +248,7 @@ def test_proactive_workflow_can_resume_from_failed_step():
         raise ValueError("invalid param: severity")
 
     workflow.start_agents = _noop
-    workflow._intent_agent.recognize = _fake_intent
+    workflow._intent_agent.recognize = _intent("resume_analysis")
     workflow._engineer_agent.analyze_task = _fake_engineer
     workflow._analyst_agent.analyze_task = _fake_analyst_bad
 
@@ -349,15 +326,6 @@ def test_proactive_workflow_can_resume_from_failed_step():
 def test_proactive_workflow_runs_parallel_delegate_branches_and_finalize():
     workflow = ProactiveBackEndWorkflow()
 
-    async def _noop():
-        return None
-
-    async def _fake_intent(*, task, metadata=None):
-        return ProactiveAgentResult(
-            ok=True,
-            output={"primary_intent_type": "parallel_analysis"},
-        )
-
     async def _fake_orchestrate(*, task, context=None):
         return ProactiveAgentResult(
             ok=True,
@@ -413,7 +381,7 @@ def test_proactive_workflow_runs_parallel_delegate_branches_and_finalize():
         )
 
     workflow.start_agents = _noop
-    workflow._intent_agent.recognize = _fake_intent
+    workflow._intent_agent.recognize = _intent("parallel_analysis")
     workflow._orchestrator_agent.orchestrate = _fake_orchestrate
     workflow._critic_agent.review = _fake_critic
     workflow._engineer_agent.analyze_task = _fake_engineer
@@ -447,15 +415,6 @@ def test_proactive_workflow_runs_parallel_delegate_branches_and_finalize():
 
 def test_proactive_workflow_surfaces_tool_receipts_from_task_graph():
     workflow = ProactiveBackEndWorkflow()
-
-    async def _noop():
-        return None
-
-    async def _fake_intent(*, task, metadata=None):
-        return ProactiveAgentResult(
-            ok=True,
-            output={"primary_intent_type": "tool_execution"},
-        )
 
     async def _fake_orchestrate(*, task, context=None):
         return ProactiveAgentResult(
@@ -520,7 +479,7 @@ def test_proactive_workflow_surfaces_tool_receipts_from_task_graph():
     }
 
     workflow.start_agents = _noop
-    workflow._intent_agent.recognize = _fake_intent
+    workflow._intent_agent.recognize = _intent("tool_execution")
     workflow._orchestrator_agent.orchestrate = _fake_orchestrate
     workflow._critic_agent.review = _fake_critic
 
@@ -565,9 +524,6 @@ def test_validate_resume_request_completeness_flags_missing_fields():
 def test_proactive_workflow_fails_when_intent_agent_returns_error():
     workflow = ProactiveBackEndWorkflow()
 
-    async def _noop():
-        return None
-
     async def _fake_intent(*, task, metadata=None):
         del task, metadata
         return ProactiveAgentResult(
@@ -595,9 +551,6 @@ def test_proactive_workflow_fails_when_intent_agent_returns_error():
 
 def test_proactive_workflow_fails_fast_for_incomplete_resume_request():
     workflow = ProactiveBackEndWorkflow()
-
-    async def _noop():
-        return None
 
     workflow.start_agents = _noop
 
@@ -705,12 +658,6 @@ def test_proactive_workflow_persists_memory_and_supports_resume_from_run_id():
     calls = {"engineer": 0, "analyst": 0}
     seen_resume_context: dict[str, object] = {}
 
-    async def _noop():
-        return None
-
-    async def _fake_intent(*, task, metadata=None):
-        return ProactiveAgentResult(ok=True, output={"primary_intent_type": "resume_analysis"})
-
     async def _fake_critic(*, task, orchestrator, receipts=None, final_output=None, phase="plan_review"):
         return ProactiveAgentResult(
             ok=True,
@@ -736,7 +683,7 @@ def test_proactive_workflow_persists_memory_and_supports_resume_from_run_id():
         return ProactiveAgentResult(ok=True, output={"report": "恢复后业务分析完成"})
 
     workflow.start_agents = _noop
-    workflow._intent_agent.recognize = _fake_intent
+    workflow._intent_agent.recognize = _intent("resume_analysis")
     workflow._critic_agent.review = _fake_critic
     workflow._engineer_agent.analyze_task = _fake_engineer
     workflow._analyst_agent.analyze_task = _fake_analyst_bad
@@ -815,12 +762,6 @@ def test_proactive_workflow_omits_memory_fields_when_memory_disabled():
 
     workflow = ProactiveBackEndWorkflow()
 
-    async def _noop():
-        return None
-
-    async def _fake_intent(*, task, metadata=None):
-        return ProactiveAgentResult(ok=True, output={"primary_intent_type": "parallel_analysis"})
-
     async def _fake_orchestrate(*, task, context=None):
         assert "memory" not in (context or {})
         return ProactiveAgentResult(
@@ -836,7 +777,7 @@ def test_proactive_workflow_omits_memory_fields_when_memory_disabled():
         return ProactiveAgentResult(ok=True, output={"ok": True, "issues": [], "suggested_fixes": [], "run_summary": {"text": "ok", "key_points": [], "receipt_command_ids": []}})
 
     workflow.start_agents = _noop
-    workflow._intent_agent.recognize = _fake_intent
+    workflow._intent_agent.recognize = _intent("parallel_analysis")
     workflow._orchestrator_agent.orchestrate = _fake_orchestrate
     workflow._critic_agent.review = _fake_critic
 
@@ -898,12 +839,6 @@ def test_proactive_workflow_disables_private_memory_only():
     fake_store = _FakeMemoryStore()
     workflow = ProactiveBackEndWorkflow()
 
-    async def _noop():
-        return None
-
-    async def _fake_intent(*, task, metadata=None):
-        return ProactiveAgentResult(ok=True, output={"primary_intent_type": "parallel_analysis"})
-
     async def _fake_orchestrate(*, task, context=None):
         return ProactiveAgentResult(
             ok=True,
@@ -924,7 +859,7 @@ def test_proactive_workflow_disables_private_memory_only():
         return ProactiveAgentResult(ok=True, output={"summary": "系统侧完成"})
 
     workflow.start_agents = _noop
-    workflow._intent_agent.recognize = _fake_intent
+    workflow._intent_agent.recognize = _intent("parallel_analysis")
     workflow._orchestrator_agent.orchestrate = _fake_orchestrate
     workflow._critic_agent.review = _fake_critic
     workflow._engineer_agent.analyze_task = _fake_engineer
@@ -1029,12 +964,6 @@ def test_proactive_workflow_resumes_pending_approval_from_blocked_step():
     workflow = ProactiveBackEndWorkflow()
     calls = {"engineer": 0, "analyst": 0}
 
-    async def _noop():
-        return None
-
-    async def _fake_intent(*, task, metadata=None):
-        return ProactiveAgentResult(ok=True, output={"primary_intent_type": "approval_resume"})
-
     async def _fake_critic(*, task, orchestrator, receipts=None, final_output=None, phase="plan_review"):
         del task, orchestrator, receipts, final_output
         return ProactiveAgentResult(
@@ -1056,7 +985,7 @@ def test_proactive_workflow_resumes_pending_approval_from_blocked_step():
         return ProactiveAgentResult(ok=True, output={"report": "审批后业务侧继续执行"})
 
     workflow.start_agents = _noop
-    workflow._intent_agent.recognize = _fake_intent
+    workflow._intent_agent.recognize = _intent("approval_resume")
     workflow._critic_agent.review = _fake_critic
     workflow._engineer_agent.analyze_task = _fake_engineer
     workflow._analyst_agent.analyze_task = _fake_analyst
@@ -1197,15 +1126,6 @@ def test_proactive_workflow_syncs_planned_graph_before_critic_review():
             self.record["error"] = error_message
             return None
 
-    async def _noop():
-        return None
-
-    async def _fake_intent(*, task, metadata=None):
-        return ProactiveAgentResult(
-            ok=True,
-            output={"primary_intent_type": "analyze_risk"},
-        )
-
     async def _fake_orchestrate(*, task, context=None):
         return ProactiveAgentResult(
             ok=True,
@@ -1250,7 +1170,7 @@ def test_proactive_workflow_syncs_planned_graph_before_critic_review():
         )
 
     workflow.start_agents = _noop
-    workflow._intent_agent.recognize = _fake_intent
+    workflow._intent_agent.recognize = _intent("analyze_risk")
     workflow._orchestrator_agent.orchestrate = _fake_orchestrate
     workflow._critic_agent.review = _fake_critic
     workflow._engineer_agent.analyze_task = _fake_engineer
@@ -1314,15 +1234,6 @@ def test_proactive_workflow_fails_when_runtime_graph_readback_mismatches():
             self.record["status"] = "failed"
             return None
 
-    async def _noop():
-        return None
-
-    async def _fake_intent(*, task, metadata=None):
-        return ProactiveAgentResult(
-            ok=True,
-            output={"primary_intent_type": "analyze_risk"},
-        )
-
     async def _fake_orchestrate(*, task, context=None):
         return ProactiveAgentResult(
             ok=True,
@@ -1339,7 +1250,7 @@ def test_proactive_workflow_fails_when_runtime_graph_readback_mismatches():
         )
 
     workflow.start_agents = _noop
-    workflow._intent_agent.recognize = _fake_intent
+    workflow._intent_agent.recognize = _intent("analyze_risk")
     workflow._orchestrator_agent.orchestrate = _fake_orchestrate
 
     fake_store = _MismatchRuntimeTaskStore()
@@ -1396,15 +1307,6 @@ def test_proactive_workflow_fails_on_orchestrator_bad_llm_output():
             self.record["status"] = "failed"
             return None
 
-    async def _noop():
-        return None
-
-    async def _fake_intent(*, task, metadata=None):
-        return ProactiveAgentResult(
-            ok=True,
-            output={"primary_intent_type": "analyze_risk"},
-        )
-
     async def _fake_orchestrate(*, task, context=None):
         return ProactiveAgentResult(
             ok=False,
@@ -1413,7 +1315,7 @@ def test_proactive_workflow_fails_on_orchestrator_bad_llm_output():
         )
 
     workflow.start_agents = _noop
-    workflow._intent_agent.recognize = _fake_intent
+    workflow._intent_agent.recognize = _intent("analyze_risk")
     workflow._orchestrator_agent.orchestrate = _fake_orchestrate
 
     fake_store = _RuntimeTaskStore()

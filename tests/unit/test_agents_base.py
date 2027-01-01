@@ -1,15 +1,8 @@
 from __future__ import annotations
 
-import sys
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_ROOT = _PROJECT_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
 
 from riskagent_backend.agents.base import BaseAgent
 from riskagent_backend.llm.llm_client import LLMError

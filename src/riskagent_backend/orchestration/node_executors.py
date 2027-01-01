@@ -14,6 +14,8 @@ from threading import Event
 from typing import Any, Awaitable, Callable
 
 from riskagent_backend.services import alert_preflight
+from riskagent_backend.services.position_report import POSITION_QUERIES
+from riskagent_backend.orchestration.position_scope import bind_position_query
 from riskagent_backend.contracts.agent_messages import validate_agent_receipt
 from riskagent_backend.contracts.approval import (
     build_approval_summary_text,
@@ -341,15 +343,7 @@ class NodeExecutor:
         )
         content = str(payload.get("content") or task.get("content") or "").strip()
 
-        if tool_name == "query_positions_by_trader" and not str(filled.get("trader_id") or "").strip():
-            tid = ctx.get("trader_id")
-            if isinstance(tid, str) and tid.strip():
-                filled["trader_id"] = tid.strip()
-            else:
-                m = re.search(r"\bTRADER-\d+\b", content, re.IGNORECASE)
-                if m:
-                    filled["trader_id"] = m.group(0).upper()
-        elif tool_name in {"query_positions_by_desk", "monitor_desk_exposure"} and not str(filled.get("desk") or "").strip():
+        if tool_name == "monitor_desk_exposure" and not str(filled.get("desk") or "").strip():
             desk = ctx.get("desk")
             if isinstance(desk, str) and desk.strip():
                 filled["desk"] = desk.strip()
@@ -367,10 +361,15 @@ class NodeExecutor:
         tool_name = str(node.get("tool_name") or "").strip()
         if not tool_name:
             return {"status": "failed", "error": "missing_tool_name", "failure_classification": "validation"}
+        raw_params = dict(node.get("params")) if isinstance(node.get("params"), dict) else {}
+        if tool_name in POSITION_QUERIES:
+            scoped = bind_position_query(task, tool_name, raw_params)
+            if scoped is None:
+                return {"status": "blocked", "error": "position_scope_unclear", "failure_classification": "validation"}
+            tool_name, raw_params = scoped
         meta = get_tool_meta(tool_name)
         if meta is None:
             return {"status": "failed", "error": f"unknown_tool:{tool_name}", "failure_classification": "dependency"}
-        raw_params = dict(node.get("params")) if isinstance(node.get("params"), dict) else {}
         if tool_name == "write_alert":
             if str(node.get("target_agent") or meta.owner).strip() != "manager":
                 return {"status": "blocked", "error": "rbac_denied", "failure_classification": "permission"}
@@ -623,7 +622,17 @@ class NodeExecutor:
                         receipt_command_ids.append(receipt_id)
             if isinstance(summary, str) and summary.strip():
                 section_text = summary.strip()
-                if tool_result is not None and " -> " not in section_text:
+                if str(payload.get("tool_name")) in POSITION_QUERIES:
+                    # Position rows are delivered separately from the bounded narrative.
+                    if payload.get("receipt_status") == "completed" and isinstance(tool_result, dict):
+                        data = tool_result.get("result")
+                        if isinstance(data, dict) and isinstance(data.get("positions"), list):
+                            count = len(data["positions"])
+                            section_text += f" · 本次查询返回 {count} 笔持仓。"
+                            total = data.get("total_delta")
+                            if type(total) in (int, float) and data.get("delta_scope") == "raw_page_sum_no_fx_conversion":
+                                section_text += f"本页原始 Delta 合计（未折汇）为 {total}。"
+                elif tool_result is not None and " -> " not in section_text:
                     try:
                         compact = json.dumps(tool_result, ensure_ascii=False)
                     except Exception:

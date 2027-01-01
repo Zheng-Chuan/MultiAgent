@@ -14,16 +14,7 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-from typing import Any
 
-import pytest
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_ROOT = _PROJECT_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
 
 from riskagent_backend.prompts.tiered_prompt_builder import (
     PromptTier,
@@ -391,11 +382,12 @@ class TestGetCacheKey:
         volatile1 = builder.build_volatile_tier(
             current_event=None, task={"id": "1"},
         )
+        key1 = builder.get_cache_key(stable, context)
         volatile2 = builder.build_volatile_tier(
             current_event=None, task={"id": "2"},
         )
-        key1 = builder.get_cache_key(stable, context)
         key2 = builder.get_cache_key(stable, context)
+        assert volatile1 != volatile2
         # 缓存键不包含 volatile 信息, 两次调用结果一致
         assert key1 == key2
 

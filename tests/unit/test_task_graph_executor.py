@@ -1,12 +1,5 @@
 import asyncio
-import sys
 from unittest.mock import patch
-from pathlib import Path
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_ROOT = _PROJECT_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
 
 from riskagent_backend.contracts.task_graph import build_task_graph_from_plan_steps
 from riskagent_backend.orchestration.task_graph_executor import TaskGraphExecutor

@@ -1,14 +1,6 @@
-import os
-import sys
 import json
-from pathlib import Path
 
 import pytest
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_ROOT = _PROJECT_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
 
 
 @pytest.mark.asyncio
@@ -185,7 +177,6 @@ async def test_proactive_workflow_requires_human_when_not_auto_approved(tmp_path
 
     async def _fake_chat(self, *, messages, model=None, temperature=0.2, max_tokens=None):
         sys_prompt = (messages[0] or {}).get("content") if isinstance(messages, list) and messages else ""
-        user_prompt = (messages[1] or {}).get("content") if isinstance(messages, list) and len(messages) > 1 else ""
         if isinstance(sys_prompt, str) and "intent extraction agent" in sys_prompt:
             obj = {
                 "schema_version": "intent_output.v2",

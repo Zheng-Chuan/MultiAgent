@@ -10,21 +10,13 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
 
 import pytest
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_ROOT = _PROJECT_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
 
 from riskagent_backend.prompts.trend_tracker import (
     TREND_DOWN,
     TREND_STABLE,
     TREND_UP,
-    TrendAnalysis,
     TrendSnapshot,
     TrendTracker,
 )

@@ -1,12 +1,5 @@
-import sys
-from pathlib import Path
 
 import pytest
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_ROOT = _PROJECT_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
 
 from riskagent_backend.services.runtime_task_store import RuntimeTaskStore
 

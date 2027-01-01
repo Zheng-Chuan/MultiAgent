@@ -16,17 +16,9 @@ Phase 6 Checkpoint 14.4.2: 记忆分级 TTL 策略.
 
 from __future__ import annotations
 
-import sys
 import time
-from pathlib import Path
 from typing import Any
 
-import pytest
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_ROOT = _PROJECT_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
 
 
 # ==================== 测试 1: kind 到 tier 映射正确 ====================

@@ -54,3 +54,31 @@ PYTHONPATH=src .venv/bin/python -m riskagent_backend.cli.replay "$RUN_ID"
   - 探针与调度：`GET /health`、`GET /ready`、`GET /cron/status`
   - 业务 BFF：`POST /api/tasks`、`GET /api/tasks/{task_id}`、`GET /api/tasks/{task_id}/graph`、`GET /api/tasks/{task_id}/memory`、`GET /api/agents`、`GET /api/memory`、`GET /api/stream`（SSE）
   - 指标与成本：`GET /metrics`、`GET /api/llm/usage`、`GET /api/llm/cost-model`、`GET /api/otel/spans`
+
+<a id="maintenance-20270101"></a>
+
+## 持仓查询如何限定范围、交付完整明细
+
+### 一笔查询经过哪三次检查
+
+1. [范围解析](../src/riskagent_backend/orchestration/position_scope.py)在派发前读取交易台名称，按完整名称匹配。请求只查某交易台时，即使计划选了全行工具，也要收窄到该台。指定交易员并要求列出“所属交易台”时，交易台是展示列。多重范围或参数冲突会阻断派发。名称识别本身不授予权限。
+2. [执行器](../src/riskagent_backend/orchestration/task_graph_executor.py)只采纳本次成功的只读持仓回执，核对实际动作、输入和结果，剔除模型生成的同名读取数据。失败、撤权或等待确认时不交付持仓页。
+3. [接口投影](../src/riskagent_backend/services/position_report.py)复用已查询的页，逐行校验范围，只交付编号、交易台和 Delta。不会为了凑齐列表扩大查询或另查一次持仓。
+
+### 客户端读取约定
+
+创建任务后轮询 `GET /api/tasks/{task_id}`。先看任务状态和业务决定，成功后再读 `result`。下列字段只在满足交付条件时出现。
+
+| 字段 | 阅读方式 |
+| --- | --- |
+| `summary` | 说明本次动作。不要从自然语言摘要反解析行数据 |
+| `position_pages[]` | 每个有效命令一页，含 `action`、范围、`limit`、`offset`、`position_count`、`possibly_more` 和 `positions` |
+| `positions[]` | `position_id`、`desk`、`delta`。缺失值保留为空，不能当零 |
+| `total_delta` 和 `delta_scope` | 可选。`raw_page_sum_no_fx_conversion` 表示当前页原始数值之和，未折汇，不能当作全行统一币种的净敞口 |
+| `artifacts[]` | 展示用标题和正文，与结构化页同源，兼容现有工作台 |
+
+有页但零行表示本页为空。没有页时先检查任务状态、权限和返回结构。`possibly_more` 为真时不要宣称已拿到全量。
+
+在合成库中，首轮按交易台查持仓时，两版都误选全行工具，读到 24 笔。增加派发前校验后，两个交易台分别只读 4 笔和 2 笔。两个交易员分别交付 5 笔和 2 笔。终版还用过宽的固定计划回放了四个输入，结果与 MySQL 逐行一致。[范围、分页和反例测试](../tests/unit/test_position_report.py)
+
+维护时，分页 SQL 和连接回收集中在 [positions_repository.py](../src/riskagent_backend/data_access/positions_repository.py)。记忆写入、模型错误处理和监控信号也分别复用原有模块，避免在展示层重复计算。

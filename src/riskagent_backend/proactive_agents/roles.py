@@ -156,6 +156,28 @@ def _single_shot_failure(
     )
 
 
+async def _observe_metrics(agent: BaseProactiveAgent, source: str, warning: str) -> None:
+    """将同一批监控字段转成各角色独立的信念记录。"""
+    try:
+        from riskagent_backend.perception.data_sources import PrometheusDataSource
+        filtered = await agent._collect_and_filter_async([PrometheusDataSource()])
+        if not filtered:
+            return
+        for sig in filtered:
+            agent.add_belief(
+                content={
+                    "source": sig.source,
+                    "metric": sig.metric,
+                    "value": sig.value,
+                    "severity": sig.severity.value,
+                },
+                source=source,
+                confidence=0.7,
+            )
+    except Exception as e:
+        logger.warning(warning, e)
+
+
 class ProactiveIntentAgent(BaseProactiveAgent):
     """
     主动意图识别 Agent.
@@ -187,24 +209,7 @@ class ProactiveIntentAgent(BaseProactiveAgent):
 
     async def _perceive_environment(self) -> None:
         """感知环境 - 监控业务指标异常."""
-        try:
-            from riskagent_backend.perception.data_sources import PrometheusDataSource
-            filtered = await self._collect_and_filter_async([PrometheusDataSource()])
-            if not filtered:
-                return
-            for sig in filtered:
-                self.add_belief(
-                    content={
-                        "source": sig.source,
-                        "metric": sig.metric,
-                        "value": sig.value,
-                        "severity": sig.severity.value,
-                    },
-                    source="intent_perception",
-                    confidence=0.7,
-                )
-        except Exception as e:
-            logger.warning("[intent] 意图感知失败: %s", e)
+        await _observe_metrics(self, "intent_perception", "[intent] 意图感知失败: %s")
 
     async def recognize(
         self,
@@ -409,24 +414,7 @@ class ProactiveOrchestratorAgent(BaseProactiveAgent):
 
     async def _perceive_environment(self) -> None:
         """主动感知 - 监控编排指标."""
-        try:
-            from riskagent_backend.perception.data_sources import PrometheusDataSource
-            filtered = await self._collect_and_filter_async([PrometheusDataSource()])
-            if not filtered:
-                return
-            for sig in filtered:
-                self.add_belief(
-                    content={
-                        "source": sig.source,
-                        "metric": sig.metric,
-                        "value": sig.value,
-                        "severity": sig.severity.value,
-                    },
-                    source="orchestration_perception",
-                    confidence=0.7,
-                )
-        except Exception as e:
-            logger.warning("[orchestrator] 感知环境失败: %s", e)
+        await _observe_metrics(self, "orchestration_perception", "[orchestrator] 感知环境失败: %s")
 
     async def orchestrate(
         self,
@@ -588,24 +576,7 @@ class ProactiveCriticAgent(BaseProactiveAgent):
 
     async def _perceive_environment(self) -> None:
         """主动感知 - 监控计划执行质量."""
-        try:
-            from riskagent_backend.perception.data_sources import PrometheusDataSource
-            filtered = await self._collect_and_filter_async([PrometheusDataSource()])
-            if not filtered:
-                return
-            for sig in filtered:
-                self.add_belief(
-                    content={
-                        "source": sig.source,
-                        "metric": sig.metric,
-                        "value": sig.value,
-                        "severity": sig.severity.value,
-                    },
-                    source="quality_perception",
-                    confidence=0.7,
-                )
-        except Exception as e:
-            logger.warning("[critic] 感知环境失败: %s", e)
+        await _observe_metrics(self, "quality_perception", "[critic] 感知环境失败: %s")
 
     async def review(
         self,
@@ -814,7 +785,23 @@ Generate JSON with:
         return output
 
 
-class ProactiveSystemEngineerAgent(BaseProactiveAgent):
+class _AnalysisAgent(BaseProactiveAgent):
+    async def analyze_task(
+        self,
+        *,
+        task: dict[str, Any],
+        context: dict[str, Any] | None = None,
+    ) -> ProactiveAgentResult:
+        """分析任务(使用 ReAct 循环)."""
+        return await self.run_with_react(
+            task=task,
+            context=context,
+            max_tokens=_effective_role_max_tokens(4096),
+            max_steps=4,
+        )
+
+
+class ProactiveSystemEngineerAgent(_AnalysisAgent):
     """
     主动系统工程师 Agent.
     
@@ -892,20 +879,6 @@ class ProactiveSystemEngineerAgent(BaseProactiveAgent):
         except Exception as e:
             logger.warning("[system_engineer] 感知环境失败: %s", e)
 
-    async def analyze_task(
-        self,
-        *,
-        task: dict[str, Any],
-        context: dict[str, Any] | None = None,
-    ) -> ProactiveAgentResult:
-        """分析任务(使用 ReAct 循环)."""
-        return await self.run_with_react(
-            task=task,
-            context=context,
-            max_tokens=_effective_role_max_tokens(4096),
-            max_steps=4,
-        )
-
     async def _generate_final_answer(self, task: dict[str, Any], history: list) -> dict[str, Any]:
         """生成系统分析结果."""
         from riskagent_backend.contracts import (
@@ -951,7 +924,7 @@ Generate JSON with:
         return output
 
 
-class ProactiveRiskAnalystAgent(BaseProactiveAgent):
+class ProactiveRiskAnalystAgent(_AnalysisAgent):
     """
     主动风险分析师 Agent.
     
@@ -1025,20 +998,6 @@ class ProactiveRiskAnalystAgent(BaseProactiveAgent):
                 )
         except Exception as e:
             logger.warning("[risk_analyst] 风险感知失败: %s", e)
-
-    async def analyze_task(
-        self,
-        *,
-        task: dict[str, Any],
-        context: dict[str, Any] | None = None,
-    ) -> ProactiveAgentResult:
-        """分析任务(使用 ReAct 循环)."""
-        return await self.run_with_react(
-            task=task,
-            context=context,
-            max_tokens=_effective_role_max_tokens(4096),
-            max_steps=4,
-        )
 
     async def _generate_final_answer(self, task: dict[str, Any], history: list) -> dict[str, Any]:
         """生成风险分析结果."""

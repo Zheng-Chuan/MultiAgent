@@ -1,14 +1,7 @@
 import json
-import sys
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_ROOT = _PROJECT_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
 
 
 def test_memory_entry_validate_and_normalize():
@@ -64,47 +57,39 @@ def test_memory_entry_scope_must_be_private_or_shared():
     assert "unsupported_scope" in errors2
 
 
+def _list_redis():
+    """Fresh storage per test, including the inclusive Redis trim/range boundary."""
+    storage = {}
+    redis = MagicMock()
+    redis.storage = storage
+    pipe = redis.pipeline.return_value
+
+    def push(key, value):
+        storage.setdefault(key, []).insert(0, value)
+        return pipe
+
+    def trim(key, start, end):
+        if key in storage:
+            storage[key] = storage[key][start:end + 1]
+        return pipe
+
+    async def read(key, start, end):
+        return storage.get(key, [])[start:end + 1]
+
+    pipe.lpush = push
+    pipe.ltrim = trim
+    pipe.expire = lambda key, ttl: pipe
+    pipe.execute = AsyncMock(return_value=[True, True, True])
+    redis.lrange = read
+    return redis
+
+
 @pytest.mark.asyncio
 async def test_memory_store_roundtrip_with_mock_redis():
     """测试 MemoryStore 使用 mock Redis."""
     from riskagent_backend.memory import MemoryStore
 
-    # 模拟存储数据
-    _store_data = {}
-
-    # 创建 mock Redis
-    mock_redis = MagicMock()
-
-    # mock pipeline
-    mock_pipeline = MagicMock()
-
-    def mock_lpush(key, value):
-        if key not in _store_data:
-            _store_data[key] = []
-        _store_data[key].insert(0, value)
-        return mock_pipeline
-
-    def mock_ltrim(key, start, end):
-        if key in _store_data:
-            arr = _store_data[key]
-            _store_data[key] = arr[start:end+1]
-        return mock_pipeline
-
-    def mock_expire(key, ttl):
-        return mock_pipeline
-
-    mock_pipeline.lpush = mock_lpush
-    mock_pipeline.ltrim = mock_ltrim
-    mock_pipeline.expire = mock_expire
-    mock_pipeline.execute = AsyncMock(return_value=[True, True, True])
-
-    mock_redis.pipeline = MagicMock(return_value=mock_pipeline)
-
-    async def mock_lrange(key, start, end):
-        arr = _store_data.get(key, [])
-        return arr[start:end+1] if arr else []
-
-    mock_redis.lrange = mock_lrange
+    mock_redis = _list_redis()
     mock_redis.hset = AsyncMock(return_value=True)
     mock_redis.hget = AsyncMock(return_value=None)
     mock_redis.hkeys = AsyncMock(return_value=[])
@@ -128,7 +113,7 @@ async def test_memory_store_roundtrip_with_mock_redis():
     assert result.get("agent_id") == "risk_analyst"
 
     # 验证数据已存储
-    assert "shared:memory" in _store_data
+    assert "shared:memory" in mock_redis.storage
 
     # 测试 list_recent
     items = await store.list_recent(
@@ -226,36 +211,7 @@ async def test_memory_store_retrieve_for_planning_summarizes_recent_hits():
     """测试 plan 前 retrieval 会汇总近期记忆."""
     from riskagent_backend.memory import MemoryStore
 
-    _store_data = {}
-    mock_redis = MagicMock()
-    mock_pipeline = MagicMock()
-
-    def mock_lpush(key, value):
-        if key not in _store_data:
-            _store_data[key] = []
-        _store_data[key].insert(0, value)
-        return mock_pipeline
-
-    def mock_ltrim(key, start, end):
-        if key in _store_data:
-            arr = _store_data[key]
-            _store_data[key] = arr[start:end + 1]
-        return mock_pipeline
-
-    def mock_expire(key, ttl):
-        return mock_pipeline
-
-    mock_pipeline.lpush = mock_lpush
-    mock_pipeline.ltrim = mock_ltrim
-    mock_pipeline.expire = mock_expire
-    mock_pipeline.execute = AsyncMock(return_value=[True, True, True])
-    mock_redis.pipeline = MagicMock(return_value=mock_pipeline)
-
-    async def mock_lrange(key, start, end):
-        arr = _store_data.get(key, [])
-        return arr[start:end + 1] if arr else []
-
-    mock_redis.lrange = mock_lrange
+    mock_redis = _list_redis()
     mock_redis.ping = AsyncMock(return_value=True)
 
     store = MemoryStore()
@@ -307,36 +263,7 @@ async def test_memory_store_retrieve_for_planning_gates_low_relevance_hits():
     """低相关记忆不会直接进入规划摘要."""
     from riskagent_backend.memory import MemoryStore
 
-    _store_data = {}
-    mock_redis = MagicMock()
-    mock_pipeline = MagicMock()
-
-    def mock_lpush(key, value):
-        if key not in _store_data:
-            _store_data[key] = []
-        _store_data[key].insert(0, value)
-        return mock_pipeline
-
-    def mock_ltrim(key, start, end):
-        if key in _store_data:
-            arr = _store_data[key]
-            _store_data[key] = arr[start:end + 1]
-        return mock_pipeline
-
-    def mock_expire(key, ttl):
-        return mock_pipeline
-
-    mock_pipeline.lpush = mock_lpush
-    mock_pipeline.ltrim = mock_ltrim
-    mock_pipeline.expire = mock_expire
-    mock_pipeline.execute = AsyncMock(return_value=[True, True, True])
-    mock_redis.pipeline = MagicMock(return_value=mock_pipeline)
-
-    async def mock_lrange(key, start, end):
-        arr = _store_data.get(key, [])
-        return arr[start:end + 1] if arr else []
-
-    mock_redis.lrange = mock_lrange
+    mock_redis = _list_redis()
     mock_redis.ping = AsyncMock(return_value=True)
 
     store = MemoryStore()
@@ -389,33 +316,7 @@ async def test_memory_store_semantic_search_returns_real_hits():
     """测试 semantic search 走真实命中路径而不是空实现."""
     from riskagent_backend.memory import MemoryConfig, MemoryStore
 
-    _store_data = {}
-    mock_redis = MagicMock()
-    mock_pipeline = MagicMock()
-
-    def mock_lpush(key, value):
-        if key not in _store_data:
-            _store_data[key] = []
-        _store_data[key].insert(0, value)
-        return mock_pipeline
-
-    def mock_ltrim(key, start, end):
-        if key in _store_data:
-            _store_data[key] = _store_data[key][start:end + 1]
-        return mock_pipeline
-
-    def mock_expire(key, ttl):
-        return mock_pipeline
-
-    mock_pipeline.lpush = mock_lpush
-    mock_pipeline.ltrim = mock_ltrim
-    mock_pipeline.expire = mock_expire
-    mock_pipeline.execute = AsyncMock(return_value=[True, True, True])
-    async def mock_lrange(key, start, end):
-        return _store_data.get(key, [])[start:end+1]
-
-    mock_redis.lrange = mock_lrange
-    mock_redis.pipeline = MagicMock(return_value=mock_pipeline)
+    mock_redis = _list_redis()
     mock_redis.ping = AsyncMock(return_value=True)
 
     store = MemoryStore(
@@ -545,35 +446,7 @@ async def test_memory_store_build_resume_payload_prefers_blocked_step_id():
 async def test_memory_store_record_working_memory_builds_private_and_shared_views():
     from riskagent_backend.memory import MemoryStore
 
-    _store_data = {}
-    mock_redis = MagicMock()
-    mock_pipeline = MagicMock()
-
-    def mock_lpush(key, value):
-        if key not in _store_data:
-            _store_data[key] = []
-        _store_data[key].insert(0, value)
-        return mock_pipeline
-
-    def mock_ltrim(key, start, end):
-        if key in _store_data:
-            _store_data[key] = _store_data[key][start:end + 1]
-        return mock_pipeline
-
-    def mock_expire(key, ttl):
-        return mock_pipeline
-
-    mock_pipeline.lpush = mock_lpush
-    mock_pipeline.ltrim = mock_ltrim
-    mock_pipeline.expire = mock_expire
-    mock_pipeline.execute = AsyncMock(return_value=[True, True, True])
-    mock_redis.pipeline = MagicMock(return_value=mock_pipeline)
-
-    async def mock_lrange(key, start, end):
-        arr = _store_data.get(key, [])
-        return arr[start:end + 1] if arr else []
-
-    mock_redis.lrange = mock_lrange
+    mock_redis = _list_redis()
     mock_redis.ping = AsyncMock(return_value=True)
 
     store = MemoryStore()
@@ -608,29 +481,7 @@ async def test_memory_store_persist_run_artifacts_saves_summary():
     """persist_run_artifacts 保存 run_summary 和 summary_entry（学习产物统一走 Skill 系统）."""
     from riskagent_backend.memory import MemoryConfig, MemoryStore
 
-    _store_data = {}
-    mock_redis = MagicMock()
-    mock_pipeline = MagicMock()
-
-    def mock_lpush(key, value):
-        if key not in _store_data:
-            _store_data[key] = []
-        _store_data[key].insert(0, value)
-        return mock_pipeline
-
-    def mock_ltrim(key, start, end):
-        if key in _store_data:
-            _store_data[key] = _store_data[key][start:end + 1]
-        return mock_pipeline
-
-    def mock_expire(key, ttl):
-        return mock_pipeline
-
-    mock_pipeline.lpush = mock_lpush
-    mock_pipeline.ltrim = mock_ltrim
-    mock_pipeline.expire = mock_expire
-    mock_pipeline.execute = AsyncMock(return_value=[True, True, True])
-    mock_redis.pipeline = MagicMock(return_value=mock_pipeline)
+    mock_redis = _list_redis()
     mock_redis.hset = AsyncMock(return_value=True)
     mock_redis.ping = AsyncMock(return_value=True)
 

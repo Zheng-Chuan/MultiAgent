@@ -8,18 +8,10 @@
 from __future__ import annotations
 
 
-
-import sys
 from datetime import datetime
 from decimal import Decimal
-from pathlib import Path
 
 import pytest  
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_ROOT = _PROJECT_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
 
 from riskagent_backend.tools import tool_helpers as helpers  
 

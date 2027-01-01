@@ -1,35 +1,14 @@
 """SkillGovernor 单测."""
 
-import sys
 import time
-from pathlib import Path
 
 import pytest
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_ROOT = _PROJECT_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
 
 
 # ==================== 测试数据构造 ====================
 
 
-def _make_skill(**kwargs) -> dict:
-    """构造测试用 Skill dict."""
-    base = {
-        "name": "交易台风险排查",
-        "summary": "从持仓查询到限额核对的完整风险排查工作流",
-        "tags": ["risk", "trading"],
-        "applicable_conditions": ["延迟异常", "告警触发"],
-        "steps": [
-            {"description": "查询持仓数据", "expected_outcome": "获取当前持仓"},
-            {"description": "核对限额", "expected_outcome": "确认是否超限"},
-        ],
-        "failure_boundary": "禁止伪造数据",
-    }
-    base.update(kwargs)
-    return base
+from tests.unit.skill_factory import make_skill as _make_skill
 
 
 def _make_injection_skill(**kwargs) -> dict:

@@ -17,7 +17,35 @@ from riskagent_backend.data_access.errors import DataAccessError, map_mysql_erro
 from riskagent_backend.data_access.mysql_engine import get_engine
 
 
-def fetch_all_positions() -> list[dict[str, Any]]:  # pylint: disable=duplicate-code
+def _read_positions(
+    operation: str, query: str, params: tuple[Any, ...] = ()
+) -> list[dict[str, Any]]:
+    conn = get_engine().raw_connection()
+    cursor = None
+    try:
+        cursor = conn.cursor(pymysql.cursors.DictCursor)
+        if params:
+            cursor.execute(query, params)
+        else:
+            cursor.execute(query)
+        return list(cursor.fetchall())
+    except pymysql.MySQLError as exc:
+        raise map_mysql_error(exc, operation=operation) from exc
+    finally:
+        try:
+            if cursor is not None:
+                cursor.close()
+        finally:
+            conn.close()
+
+
+def fetch_position_desks() -> list[str]:
+    """Read only desk labels for scope resolution, never the underlying positions."""
+    rows = _read_positions("fetch_position_desks", "SELECT DISTINCT desk FROM positions WHERE desk IS NOT NULL")
+    return [r["desk"] for r in rows if isinstance(r.get("desk"), str) and r["desk"].strip()]
+
+
+def fetch_all_positions() -> list[dict[str, Any]]:
     """
     获取所有头寸记录.
     按 entry_date 倒序排列.
@@ -25,28 +53,15 @@ def fetch_all_positions() -> list[dict[str, Any]]:  # pylint: disable=duplicate-
     返回:
         头寸字典列表
     """
-    conn = get_engine().raw_connection()
-    cursor = None
-    try:
-        try:
-            cursor = conn.cursor(pymysql.cursors.DictCursor)
-            cursor.execute(
-                """
+    return _read_positions(
+        "fetch_all_positions",
+        """
                 SELECT position_id, trader_id, desk, security_id,
                        quantity, delta, entry_date, currency
                 FROM positions
                 ORDER BY entry_date DESC, position_id ASC
-                """
-            )
-            return list(cursor.fetchall())
-        except pymysql.MySQLError as e:
-            raise map_mysql_error(e, operation="fetch_all_positions") from e
-    finally:
-        try:
-            if cursor is not None:
-                cursor.close()
-        finally:
-            conn.close()
+                """,
+    )
 
 
 async def fetch_positions_by_desk_for_monitoring_with_retry(
@@ -77,36 +92,16 @@ async def fetch_positions_by_desk_for_monitoring_with_retry(
     return []
 
 
-def fetch_positions_by_trader(
-    trader_id: str,
-    start_date: Optional[str] = None,
-    end_date: Optional[str] = None,
-    limit: int = 100,
-    offset: int = 0
+def _position_page(
+    operation: str,
+    query: str,
+    identity: str,
+    start_date: Optional[str],
+    end_date: Optional[str],
+    limit: int,
+    offset: int,
 ) -> list[dict[str, Any]]:
-    """
-    按 Trader ID 查询头寸.
-
-    参数:
-        trader_id: 交易员 ID
-        start_date: 开始日期
-        end_date: 结束日期
-        limit: 限制条数
-        offset: 偏移量
-
-    返回:
-        头寸列表
-    """
-    query = (
-        """
-        SELECT position_id, trader_id, desk, security_id,
-               quantity, delta, entry_date, currency
-        FROM positions
-        WHERE trader_id = %s
-        """
-    )
-    params: list[Any] = [trader_id]
-
+    params: list[Any] = [identity]
     if start_date is not None:
         query += " AND entry_date >= %s"
         params.append(start_date)
@@ -117,21 +112,27 @@ def fetch_positions_by_trader(
     query += " ORDER BY entry_date DESC, position_id ASC LIMIT %s OFFSET %s"
     params.extend([limit, offset])
 
-    conn = get_engine().raw_connection()
-    cursor = None
-    try:
-        try:
-            cursor = conn.cursor(pymysql.cursors.DictCursor)
-            cursor.execute(query, tuple(params))
-            return list(cursor.fetchall())
-        except pymysql.MySQLError as e:
-            raise map_mysql_error(e, operation="fetch_positions_by_trader") from e
-    finally:
-        try:
-            if cursor is not None:
-                cursor.close()
-        finally:
-            conn.close()
+    return _read_positions(operation, query, tuple(params))
+
+
+def fetch_positions_by_trader(
+    trader_id: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0
+) -> list[dict[str, Any]]:
+    """按交易员和可选起止日期分页查询头寸。"""
+    return _position_page(
+        "fetch_positions_by_trader",
+        """
+        SELECT position_id, trader_id, desk, security_id,
+               quantity, delta, entry_date, currency
+        FROM positions
+        WHERE trader_id = %s
+        """,
+        trader_id, start_date, end_date, limit, offset,
+    )
 
 
 def fetch_positions_by_desk(
@@ -141,54 +142,17 @@ def fetch_positions_by_desk(
     limit: int,
     offset: int,
 ) -> list[dict[str, Any]]:
-    """
-    按 Desk 查询头寸.
-
-    参数:
-        desk_name: 交易台名称
-        start_date: 开始日期
-        end_date: 结束日期
-        limit: 限制条数
-        offset: 偏移量
-
-    返回:
-        头寸列表
-    """
-    query = (
+    """按交易台和可选起止日期分页查询头寸。"""
+    return _position_page(
+        "fetch_positions_by_desk",
         """
         SELECT position_id, trader_id, desk, security_id,
                quantity, delta, entry_date, currency
         FROM positions
         WHERE desk = %s
-        """
+        """,
+        desk_name, start_date, end_date, limit, offset,
     )
-    params: list[Any] = [desk_name]
-
-    if start_date is not None:
-        query += " AND entry_date >= %s"
-        params.append(start_date)
-    if end_date is not None:
-        query += " AND entry_date <= %s"
-        params.append(end_date)
-
-    query += " ORDER BY entry_date DESC, position_id ASC LIMIT %s OFFSET %s"
-    params.extend([limit, offset])
-
-    conn = get_engine().raw_connection()
-    cursor = None
-    try:
-        try:
-            cursor = conn.cursor(pymysql.cursors.DictCursor)
-            cursor.execute(query, tuple(params))
-            return list(cursor.fetchall())
-        except pymysql.MySQLError as e:
-            raise map_mysql_error(e, operation="fetch_positions_by_desk") from e
-    finally:
-        try:
-            if cursor is not None:
-                cursor.close()
-        finally:
-            conn.close()
 
 
 def fetch_positions_by_desk_for_monitoring(desk: str) -> list[dict[str, Any]]:
@@ -202,29 +166,16 @@ def fetch_positions_by_desk_for_monitoring(desk: str) -> list[dict[str, Any]]:
     返回:
         头寸列表
     """
-    conn = get_engine().raw_connection()
-    cursor = None
-    try:
-        try:
-            cursor = conn.cursor(pymysql.cursors.DictCursor)
-            cursor.execute(
-                """
+    return _read_positions(
+        "fetch_positions_by_desk_for_monitoring",
+        """
                 SELECT position_id, trader_id, desk, security_id,
                        quantity, delta, entry_date, currency
                 FROM positions
                 WHERE desk = %s
                 """,
-                (desk,),
-            )
-            return list(cursor.fetchall())
-        except pymysql.MySQLError as e:
-            raise map_mysql_error(e, operation="fetch_positions_by_desk_for_monitoring") from e
-    finally:
-        try:
-            if cursor is not None:
-                cursor.close()
-        finally:
-            conn.close()
+        (desk,),
+    )
 
 
 def fetch_total_delta() -> float | None:

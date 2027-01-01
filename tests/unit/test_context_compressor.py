@@ -14,20 +14,12 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_ROOT = _PROJECT_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
-
 from riskagent_backend.memory.context_compressor import (
-    CompressionResult,
     ContextCompressor,
 )
 
@@ -292,7 +284,6 @@ class TestCompress:
             if "..." in line:
                 # 有截断
                 content_part = line.split("] ", 1)[-1] if "] " in line else line
-                content_without_dots = content_part.rstrip(".")
                 assert len(content_part) <= 103  # 100 chars + "..."
 
     @pytest.mark.asyncio

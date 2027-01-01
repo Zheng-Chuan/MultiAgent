@@ -157,6 +157,64 @@ def _parse_skill_row(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_MEMORY_UPSERT = text("""
+            INSERT INTO memory_store (
+                entry_id, ts_ms, agent_id, scope, kind, memory_type,
+                content, source, confidence, created_by, trace_ref,
+                tags, session_id, run_id, ttl_tier
+            ) VALUES (
+                :entry_id, :ts_ms, :agent_id, :scope, :kind, :memory_type,
+                :content, :source, :confidence, :created_by, :trace_ref,
+                :tags, :session_id, :run_id, :ttl_tier
+            )
+            ON DUPLICATE KEY UPDATE
+                ts_ms = VALUES(ts_ms),
+                agent_id = VALUES(agent_id),
+                scope = VALUES(scope),
+                kind = VALUES(kind),
+                memory_type = VALUES(memory_type),
+                content = VALUES(content),
+                source = VALUES(source),
+                confidence = VALUES(confidence),
+                created_by = VALUES(created_by),
+                trace_ref = VALUES(trace_ref),
+                tags = VALUES(tags),
+                session_id = VALUES(session_id),
+                run_id = VALUES(run_id),
+                ttl_tier = VALUES(ttl_tier)
+        """)
+
+_SKILL_UPSERT = text("""
+            INSERT INTO skill_store (
+                skill_id, name, summary, tags, applicable_conditions, steps,
+                failure_boundary, confidence, write_origin, status,
+                usage_count, success_rate, revision_history,
+                source_run_id, source_agent_id, created_at, updated_at
+            ) VALUES (
+                :skill_id, :name, :summary, :tags, :applicable_conditions, :steps,
+                :failure_boundary, :confidence, :write_origin, :status,
+                :usage_count, :success_rate, :revision_history,
+                :source_run_id, :source_agent_id, :created_at, :updated_at
+            )
+            ON DUPLICATE KEY UPDATE
+                name = VALUES(name),
+                summary = VALUES(summary),
+                tags = VALUES(tags),
+                applicable_conditions = VALUES(applicable_conditions),
+                steps = VALUES(steps),
+                failure_boundary = VALUES(failure_boundary),
+                confidence = VALUES(confidence),
+                write_origin = VALUES(write_origin),
+                status = VALUES(status),
+                usage_count = VALUES(usage_count),
+                success_rate = VALUES(success_rate),
+                revision_history = VALUES(revision_history),
+                source_run_id = VALUES(source_run_id),
+                source_agent_id = VALUES(source_agent_id),
+                updated_at = VALUES(updated_at)
+        """)
+
+
 class PersistenceBackend:
     """MySQL 持久化后端, 异步落盘关键记忆数据."""
 
@@ -192,35 +250,8 @@ class PersistenceBackend:
             logger.warning("persist_memory_entry: entry_id is empty, skipping")
             return False
 
-        sql = text("""
-            INSERT INTO memory_store (
-                entry_id, ts_ms, agent_id, scope, kind, memory_type,
-                content, source, confidence, created_by, trace_ref,
-                tags, session_id, run_id, ttl_tier
-            ) VALUES (
-                :entry_id, :ts_ms, :agent_id, :scope, :kind, :memory_type,
-                :content, :source, :confidence, :created_by, :trace_ref,
-                :tags, :session_id, :run_id, :ttl_tier
-            )
-            ON DUPLICATE KEY UPDATE
-                ts_ms = VALUES(ts_ms),
-                agent_id = VALUES(agent_id),
-                scope = VALUES(scope),
-                kind = VALUES(kind),
-                memory_type = VALUES(memory_type),
-                content = VALUES(content),
-                source = VALUES(source),
-                confidence = VALUES(confidence),
-                created_by = VALUES(created_by),
-                trace_ref = VALUES(trace_ref),
-                tags = VALUES(tags),
-                session_id = VALUES(session_id),
-                run_id = VALUES(run_id),
-                ttl_tier = VALUES(ttl_tier)
-        """)
-
         try:
-            await asyncio.to_thread(self._execute_write, sql, row)
+            await asyncio.to_thread(self._execute_write, _MEMORY_UPSERT, row)
             return True
         except Exception:
             logger.exception("persist_memory_entry failed: entry_id=%s", row["entry_id"])
@@ -243,35 +274,8 @@ class PersistenceBackend:
         if not rows:
             return 0
 
-        sql = text("""
-            INSERT INTO memory_store (
-                entry_id, ts_ms, agent_id, scope, kind, memory_type,
-                content, source, confidence, created_by, trace_ref,
-                tags, session_id, run_id, ttl_tier
-            ) VALUES (
-                :entry_id, :ts_ms, :agent_id, :scope, :kind, :memory_type,
-                :content, :source, :confidence, :created_by, :trace_ref,
-                :tags, :session_id, :run_id, :ttl_tier
-            )
-            ON DUPLICATE KEY UPDATE
-                ts_ms = VALUES(ts_ms),
-                agent_id = VALUES(agent_id),
-                scope = VALUES(scope),
-                kind = VALUES(kind),
-                memory_type = VALUES(memory_type),
-                content = VALUES(content),
-                source = VALUES(source),
-                confidence = VALUES(confidence),
-                created_by = VALUES(created_by),
-                trace_ref = VALUES(trace_ref),
-                tags = VALUES(tags),
-                session_id = VALUES(session_id),
-                run_id = VALUES(run_id),
-                ttl_tier = VALUES(ttl_tier)
-        """)
-
         try:
-            count = await asyncio.to_thread(self._execute_batch_write, sql, rows)
+            count = await asyncio.to_thread(self._execute_batch_write, _MEMORY_UPSERT, rows)
             return count
         except Exception:
             logger.exception("batch_persist_memory failed: count=%d", len(rows))
@@ -345,38 +349,8 @@ class PersistenceBackend:
             logger.warning("persist_skill: skill_id is empty, skipping")
             return False
 
-        sql = text("""
-            INSERT INTO skill_store (
-                skill_id, name, summary, tags, applicable_conditions, steps,
-                failure_boundary, confidence, write_origin, status,
-                usage_count, success_rate, revision_history,
-                source_run_id, source_agent_id, created_at, updated_at
-            ) VALUES (
-                :skill_id, :name, :summary, :tags, :applicable_conditions, :steps,
-                :failure_boundary, :confidence, :write_origin, :status,
-                :usage_count, :success_rate, :revision_history,
-                :source_run_id, :source_agent_id, :created_at, :updated_at
-            )
-            ON DUPLICATE KEY UPDATE
-                name = VALUES(name),
-                summary = VALUES(summary),
-                tags = VALUES(tags),
-                applicable_conditions = VALUES(applicable_conditions),
-                steps = VALUES(steps),
-                failure_boundary = VALUES(failure_boundary),
-                confidence = VALUES(confidence),
-                write_origin = VALUES(write_origin),
-                status = VALUES(status),
-                usage_count = VALUES(usage_count),
-                success_rate = VALUES(success_rate),
-                revision_history = VALUES(revision_history),
-                source_run_id = VALUES(source_run_id),
-                source_agent_id = VALUES(source_agent_id),
-                updated_at = VALUES(updated_at)
-        """)
-
         try:
-            await asyncio.to_thread(self._execute_write, sql, row)
+            await asyncio.to_thread(self._execute_write, _SKILL_UPSERT, row)
             return True
         except Exception:
             logger.exception("persist_skill failed: skill_id=%s", row["skill_id"])

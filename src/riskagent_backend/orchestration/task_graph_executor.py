@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import time
 from ast import literal_eval
@@ -22,6 +21,7 @@ from typing import Any, Awaitable, Callable
 
 from riskagent_backend.contracts.task_graph import normalize_task_graph, valid_condition
 from riskagent_backend.orchestration.node_executors import NodeExecutor, receipt_status
+from riskagent_backend.services.position_report import POSITION_QUERIES, in_scope
 from riskagent_backend.services.alert_preflight import HistoricalBook
 from riskagent_backend.orchestration.tool_executor import execute_agent_command  # noqa: F401
 from riskagent_backend.orchestration.tool_registry import hosted_alert_owner
@@ -86,6 +86,7 @@ class TaskGraphExecutor:
         node_outputs = self._extract_node_outputs(prior_state)
         by_step: dict[str, ProactiveAgentResult] = {}
         receipts = self._extract_receipts(prior_state)
+        current_commands: set[str] = set()
         approval_records = self._extract_approval_records(prior_state)
         execution_trace = list(prior_state.get("trace", [])) if isinstance(prior_state.get("trace"), list) else []
         retry_records = list(prior_state.get("retry_records", [])) if isinstance(prior_state.get("retry_records"), list) else []
@@ -295,6 +296,8 @@ class TaskGraphExecutor:
                     ]
                     receipt["step_id"] = step_id
                     receipts.append(receipt)
+                    if isinstance(receipt.get("command_id"), str):
+                        current_commands.add(receipt["command_id"])
                 if isinstance(node_result.get("approval_record"), dict):
                     approval_record = dict(node_result["approval_record"])
                     approval_records = [
@@ -413,15 +416,24 @@ class TaskGraphExecutor:
         reads = []
         for receipt in receipts:
             output = receipt.get("outputs") or receipt.get("output")
-            if not receipt.get("ok") or not isinstance(output, dict):
+            if receipt_status(receipt) != "completed" or not isinstance(output, dict):
                 continue
             action = output.get("action")
-            if action in {"query_all_positions", "query_positions_by_trader", "query_positions_by_desk",
-                          "calculate_total_delta", "get_recent_alerts"} and isinstance(output.get("result"), dict):
-                reads.append({"command_id": receipt.get("command_id"), "action": action,
-                              "trust_level": "untrusted", "result": output["result"]})
+            data = output.get("result")
+            if not isinstance(data, dict) or not isinstance(action, str) or action != receipt.get("tool_name"):
+                continue
+            if action in POSITION_QUERIES:
+                if receipt.get("command_id") not in current_commands or not in_scope(action, receipt, data):
+                    continue
+            elif action not in {"calculate_total_delta", "get_recent_alerts"}:
+                continue
+            reads.append({"command_id": receipt.get("command_id"), "action": action,
+                          "trust_level": "untrusted", "result": data})
+        # Discard model-provided reads, including when no command actually ran.
+        final_output = dict(final_output)
+        final_output.pop("business_reads", None)
         if reads:
-            final_output = {**final_output, "business_reads": reads}
+            final_output["business_reads"] = reads
 
         return {
             "status": status,
@@ -773,13 +785,6 @@ class TaskGraphExecutor:
                 tool_name = receipt.get("tool_name")
                 outputs = receipt.get("outputs") if receipt.get("outputs") is not None else receipt.get("output")
                 summary_text = f"tool {tool_name} {receipt_status(receipt)} cmd:{command_id}"
-                if outputs is not None:
-                    try:
-                        compact = json.dumps(outputs, ensure_ascii=False)
-                    except Exception:
-                        compact = str(outputs)
-                    if compact:
-                        summary_text = f"{summary_text} -> {compact[:500]}"
                 node_outputs[command_id] = {
                     "summary": summary_text,
                     "receipt_status": receipt_status(receipt),

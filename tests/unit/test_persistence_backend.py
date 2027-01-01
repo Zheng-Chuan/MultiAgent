@@ -12,21 +12,12 @@
 
 from __future__ import annotations
 
-import json
-import sys
-from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
 from typing import Any
 
 import pytest
 from sqlalchemy import create_engine, text as sa_text
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_ROOT = _PROJECT_ROOT / "src"
-if str(_SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SRC_ROOT))
 
 
 # ==================== SQLite Mock Engine ====================

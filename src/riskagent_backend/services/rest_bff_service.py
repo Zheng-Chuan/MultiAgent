@@ -19,6 +19,7 @@ from riskagent_backend.observability.run_trace import get_run_trace_store
 from riskagent_backend.orchestration.order_submission import OrderSubmission
 from riskagent_backend.orchestration.backend_workflow import submit_user_task
 from riskagent_backend.orchestration.proactive_workflow import get_proactive_workflow
+from riskagent_backend.services.position_report import add_position_reports
 from riskagent_backend.services.runtime_task_store import (
     build_empty_task_graph_snapshot,
     build_task_graph_snapshot,
@@ -81,7 +82,7 @@ def _extract_error_payload(result: dict[str, Any] | None) -> dict[str, str] | No
     return None
 
 
-def _build_result_payload(final_output: dict[str, Any] | None) -> dict[str, Any] | None:
+def _build_result_payload(final_output: dict[str, Any] | None, *, completed: bool = False) -> dict[str, Any] | None:
     if not isinstance(final_output, dict) or not final_output:
         return None
     decision = final_output.get("decision")
@@ -142,14 +143,16 @@ def _build_result_payload(final_output: dict[str, Any] | None) -> dict[str, Any]
     payload: dict[str, Any] = {"summary": summary}
     if artifacts:
         payload["artifacts"] = artifacts
+    if completed:
+        add_position_reports(payload, final_output)
     return payload
 
 
 def _public_outcome(snapshot: dict) -> dict | None:
     from .alert_outcome import public_state
 
-    payload = _build_result_payload(snapshot.get("result"))
     state = public_state(snapshot.get("business_state"))
+    payload = _build_result_payload(snapshot.get("result"), completed=snapshot.get("status") == "completed" and not state)
     if not state:
         return payload
     if state["business_state"] == "approval_recorded":
@@ -434,7 +437,8 @@ class RestBffService:
                 else None
             ),
             "result": _build_result_payload(
-                data.get("final_output") if isinstance(data.get("final_output"), dict) else None
+                data.get("final_output") if isinstance(data.get("final_output"), dict) else None,
+                completed=data.get("status") == "completed" and not data.get("business_outcome"),
             ),
             "error": _extract_error_payload(data),
             "created_at": created_at,
